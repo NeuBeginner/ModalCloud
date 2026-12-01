@@ -1,0 +1,22 @@
+{
+  "name": "modalcloud",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview",
+    "test": "node --test tests/test_crypto.mjs tests/test_auth.mjs tests/test_sync.mjs tests/test_sync_folder.mjs tests/test_sync_db.mjs test_crypto.mjs",
+    "test:api": "python -m pytest -q tests/",
+    "test:live": "python -m pytest -q test_live_deployment.py"
+  },
+  "dependencies": {
+    "@vitejs/plugin-react": "latest",
+    "jszip": "^3.10.2",
+    "lucide-react": "^0.468.0",
+    "react": "latest",
+    "react-dom": "latest",
+    "vite": "latest"
+  }
+}

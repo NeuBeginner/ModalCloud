@@ -1,0 +1,29 @@
+# Dependencies & Build
+node_modules/
+dist/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+venv/
+env/
+
+# Environment & Secrets
+.env
+.env.*
+
+# Logs & Temporary/Test Artifacts
+*.log
+.tmp_local_vault/
+.tmp_sync_e2e/
+tests/tmp/
+*.db
+*.sqlite
+*.sqlite3
+
+# OS
+.DS_Store
+Thumbs.db

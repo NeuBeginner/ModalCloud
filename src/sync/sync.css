@@ -1,0 +1,270 @@
+/* ===== ModalCloud: панель синхронизации папки с облаком ===== */
+
+.mc-modal-sync {
+  max-width: 620px;
+}
+
+.mc-sync-title {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+
+.mc-sync-body {
+  gap: 13px;
+}
+
+.mc-sync-summary {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.mc-sync-stat {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  padding: 9px 6px;
+  border-radius: var(--mc-radius);
+  background: var(--mc-panel-2);
+  border: 1px solid var(--mc-line);
+}
+
+.mc-sync-stat strong {
+  font-size: 18px;
+  line-height: 1.1;
+}
+
+.mc-sync-stat span {
+  font-size: 11px;
+  color: var(--mc-muted);
+  text-align: center;
+}
+
+.mc-sync-stat.danger strong {
+  color: var(--mc-red);
+}
+
+.mc-sync-note {
+  margin: 0;
+  font-size: 12px;
+  color: var(--mc-muted);
+  line-height: 1.5;
+}
+
+.mc-sync-note code {
+  color: var(--mc-text);
+  background: var(--mc-panel-2);
+  border-radius: 5px;
+  padding: 1px 5px;
+}
+
+.mc-sync-block {
+  border: 1px solid var(--mc-line);
+  border-radius: var(--mc-radius);
+  overflow: hidden;
+}
+
+.mc-sync-block-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 10px;
+  font-size: 12px;
+  font-weight: 600;
+  background: var(--mc-panel-2);
+  border-bottom: 1px solid var(--mc-line);
+}
+
+.mc-sync-block-head.danger {
+  color: var(--mc-red);
+}
+
+.mc-sync-list {
+  max-height: 190px;
+  overflow-y: auto;
+}
+
+.mc-sync-row {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 5px 10px;
+  font-size: 12px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.04);
+}
+
+.mc-sync-row:last-child {
+  border-bottom: none;
+}
+
+.mc-sync-row-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mc-sync-row-size {
+  flex: 0 0 auto;
+  color: var(--mc-muted);
+  font-size: 11px;
+}
+
+.mc-sync-row-tag {
+  flex: 0 0 auto;
+  font-size: 11px;
+  color: var(--mc-muted);
+  background: var(--mc-panel-2);
+  border-radius: 5px;
+  padding: 1px 6px;
+  max-width: 45%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mc-sync-more {
+  padding: 5px 10px;
+  font-size: 11px;
+  color: var(--mc-muted);
+}
+
+.mc-sync-empty {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 11px 12px;
+  font-size: 12.5px;
+  color: var(--mc-muted);
+  background: var(--mc-panel-2);
+  border: 1px solid var(--mc-line);
+  border-radius: var(--mc-radius);
+}
+
+.mc-sync-empty.success {
+  color: var(--mc-green);
+}
+
+.mc-sync-empty.danger {
+  color: var(--mc-red);
+}
+
+.mc-sync-check {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--mc-muted);
+  cursor: pointer;
+  line-height: 1.4;
+}
+
+.mc-sync-check input {
+  margin-top: 2px;
+  accent-color: var(--mc-accent);
+}
+
+.mc-sync-running {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.mc-sync-running-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+}
+
+.mc-sync-running-count {
+  margin-left: auto;
+  color: var(--mc-muted);
+  font-size: 12px;
+}
+
+.mc-sync-bar {
+  height: 6px;
+  border-radius: 999px;
+  background: var(--mc-panel-2);
+  overflow: hidden;
+}
+
+.mc-sync-bar span {
+  display: block;
+  height: 100%;
+  background: var(--mc-accent);
+  transition: width 0.15s linear;
+}
+
+.mc-sync-running-file {
+  font-size: 12px;
+  color: var(--mc-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mc-sync-actions {
+  padding: 12px 16px;
+  border-top: 1px solid var(--mc-line);
+  justify-content: flex-end;
+}
+
+/* ===== Запомненная папка ===== */
+
+.mc-sync-folder {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--mc-line);
+  border-radius: var(--mc-radius);
+  background: var(--mc-panel-2);
+  color: var(--mc-text);
+}
+
+.mc-sync-folder-info {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.mc-sync-folder-info strong {
+  font-size: 13px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mc-sync-folder-info span {
+  font-size: 11.5px;
+  color: var(--mc-muted);
+  line-height: 1.4;
+}
+
+.mc-sync-choose {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.mc-sync-fallback {
+  font-size: 12.5px;
+  color: var(--mc-muted);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+
+.mc-sync-fallback:hover {
+  color: var(--mc-text);
+}
+
