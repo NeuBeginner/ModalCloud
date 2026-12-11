@@ -1302,3 +1302,47 @@ def test_request_path_candidates_and_signature_with_cyrillic_and_spaces(raw_clie
     )
     assert resp.status_code == 404  # авторизация пройдена (не 401), файла просто нет
 
+
+def test_sync_tree_endpoint(client, tmp_path):
+    """Эндпоинт /api/sync/tree возвращает все папки и файлы внутри base за один запрос."""
+    assert client.post("/api/folders", json={"name": "sub", "path": ""}).status_code == 200
+    assert client.post("/api/folders", json={"name": "nested", "path": "sub"}).status_code == 200
+    (tmp_path / "vault" / ".hidden").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "vault" / ".hidden" / "secret.bin").write_bytes(b"ignored")
+
+    assert client.post(
+        "/api/upload",
+        data={"folder": ""},
+        files={"file": ("root.bin", make_container(scope="master"), "application/octet-stream")},
+    ).status_code == 200
+    assert client.post(
+        "/api/upload",
+        data={"folder": "sub"},
+        files={"file": ("a.bin", make_container(scope="master"), "application/octet-stream")},
+    ).status_code == 200
+    assert client.post(
+        "/api/upload",
+        data={"folder": "sub/nested"},
+        files={"file": ("b.bin", make_container(scope="file"), "application/octet-stream")},
+    ).status_code == 200
+
+    resp_all = client.get("/api/sync/tree", params={"base": ""})
+    assert resp_all.status_code == 200
+    data_all = resp_all.json()
+    assert {f["path"] for f in data_all["folders"]} == {"sub", "sub/nested"}
+    files_all = {f["path"]: f for f in data_all["files"]}
+    assert set(files_all) == {"root.bin", "sub/a.bin", "sub/nested/b.bin"}
+    assert files_all["sub/nested/b.bin"]["locked"] is True
+    assert files_all["sub/a.bin"]["locked"] is False
+
+    resp_sub = client.get("/api/sync/tree", params={"base": "sub"})
+    assert resp_sub.status_code == 200
+    data_sub = resp_sub.json()
+    assert [f["path"] for f in data_sub["folders"]] == ["sub/nested"]
+    assert {f["path"] for f in data_sub["files"]} == {"sub/a.bin", "sub/nested/b.bin"}
+
+    resp_missing = client.get("/api/sync/tree", params={"base": "no_such_dir"})
+    assert resp_missing.status_code == 200
+    assert resp_missing.json() == {"folders": [], "files": []}
+
+

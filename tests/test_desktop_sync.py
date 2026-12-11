@@ -29,6 +29,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from desktop_client.api_client import UPLOAD_CHUNK_SIZE, ModalCloudClient  # noqa: E402
 from desktop_client.cfapi import get_on_disk_size, is_dehydrated_placeholder  # noqa: E402
+from desktop_client.windows_integration import is_local_path_locked, unlock_local_path  # noqa: E402
 from desktop_client.crypto_container import (  # noqa: E402
     decrypt_container,
     encrypt_bytes,
@@ -837,10 +838,26 @@ def test_cloud_locked_encrypts_with_separate_password_and_keeps_tree_visible(env
     file_pw = "File-Secret-Pass-99!"
     engine.set_policy("Secret", "cloud_locked", is_dir=True, apply_recursive=True, sync_immediately=True, lock_password=file_pw)
 
-    # Локальные открытые файлы и пустая папка Secret удалены с ПК.
-    assert not (local_dir / "Secret" / "notes.txt").exists()
-    assert not (local_dir / "Secret" / "Sub" / "deep.bin").exists()
-    assert not (local_dir / "Secret").exists()
+    # Папка Secret видна на ПК, внутрь неё можно зайти и видеть файлы/подпапки,
+    # а файлы внутри заблокированы и содержат 0 Б открытых данных.
+    assert (local_dir / "Secret").is_dir()
+    assert "Secret" in os.listdir(local_dir)
+    assert not is_local_path_locked(local_dir / "Secret")
+    assert "notes.txt" in os.listdir(local_dir / "Secret")
+    assert "Sub" in os.listdir(local_dir / "Secret")
+    assert "deep.bin" in os.listdir(local_dir / "Secret" / "Sub")
+    assert (local_dir / "Secret" / "notes.txt").stat().st_size == 0
+    assert (local_dir / "Secret" / "Sub" / "deep.bin").stat().st_size == 0
+    assert is_local_path_locked(local_dir / "Secret" / "notes.txt")
+    assert is_local_path_locked(local_dir / "Secret" / "Sub" / "deep.bin")
+    with pytest.raises(PermissionError):
+        (local_dir / "Secret" / "notes.txt").read_bytes()
+    with pytest.raises(PermissionError):
+        (local_dir / "Secret" / "notes.txt").unlink()
+    with pytest.raises(PermissionError):
+        (local_dir / "Secret" / "notes.txt").write_bytes(b"hack")
+    with pytest.raises(PermissionError):
+        shutil.rmtree(local_dir / "Secret")
 
     # На сервере контейнеры зашифрованы отдельным паролем (scope='file'), мастер-пароль не подходит.
     notes_remote = (server.vault_dir / "Secret" / "notes.txt.modalcloud").read_bytes()
@@ -851,6 +868,15 @@ def test_cloud_locked_encrypts_with_separate_password_and_keeps_tree_visible(env
     assert dec_notes.data == b"top secret note"
     assert dec_notes.scope == "file"
     assert decrypt_container(deep_remote, file_pw).data == b"\x01\x02\x03deep-payload"
+
+    # Новый файл, добавленный в защищённую папку в той же сессии, шифруется автоматически.
+    (local_dir / "Secret" / "added_later.txt").write_text("added in same session", encoding="utf-8")
+    rep_added = engine.sync_once()
+    assert rep_added.errors == []
+    assert rep_added.uploaded == 1
+    assert (local_dir / "Secret" / "added_later.txt").stat().st_size == 0
+    assert is_local_path_locked(local_dir / "Secret" / "added_later.txt")
+    assert decrypt_container((server.vault_dir / "Secret" / "added_later.txt.modalcloud").read_bytes(), file_pw).data == b"added in same session"
 
     # В дереве видны папки и файлы со статусом cloud_locked.
     tree_online = {e.rel_path: e for e in engine.build_tree_view(include_remote=True)}
@@ -872,7 +898,9 @@ def test_cloud_locked_encrypts_with_separate_password_and_keeps_tree_visible(env
     rep_re = engine2.connect(pw, start_background=False, run_initial_sync=True)
     assert rep_re.downloaded == 0
     assert rep_re.errors == []
-    assert not (local_dir / "Secret" / "notes.txt").exists()
+    assert (local_dir / "Secret").is_dir()
+    assert not is_local_path_locked(local_dir / "Secret")
+    assert is_local_path_locked(local_dir / "Secret" / "notes.txt")
 
     # Доступ к защищённому файлу: неверный пароль отклоняется, верный сохраняет файл.
     out_file = tmp_path / "exported_notes.txt"
@@ -898,17 +926,28 @@ def test_cloud_locked_encrypts_with_separate_password_and_keeps_tree_visible(env
     assert master_dec.scope == "master"
     assert master_dec.data == b"top secret note"
 
-    # Одиночный файл в cloud_locked -> затем unlock_to_policy('local_only') удаляет с Modal и оставляет на ПК.
+    # Одиночный файл в cloud_locked виден на ПК (0 Б, заблокирован ACL) -> затем unlock_to_policy('local_only') снимает защиту.
     engine2.set_policy("single.txt", "cloud_locked", is_dir=False, sync_immediately=True, lock_password="Single-PW!")
-    assert not (local_dir / "single.txt").exists()
+    single_path = local_dir / "single.txt"
+    assert single_path.exists()
+    assert "single.txt" in os.listdir(local_dir)
+    assert single_path.stat().st_size == 0
+    assert is_local_path_locked(single_path)
+    with pytest.raises(PermissionError):
+        single_path.read_bytes()
+    with pytest.raises(PermissionError):
+        single_path.write_bytes(b"overwrite")
+    with pytest.raises(PermissionError):
+        single_path.unlink()
     engine2.unlock_to_policy("single.txt", "local_only", "Single-PW!", is_dir=False)
-    assert (local_dir / "single.txt").read_text(encoding="utf-8") == "single locked file"
+    assert not is_local_path_locked(single_path)
+    assert single_path.read_text(encoding="utf-8") == "single locked file"
     assert not (server.vault_dir / "single.txt.modalcloud").exists()
     engine2.close()
 
 
 def test_remote_locked_file_from_web_is_never_decrypted_with_master(env):
-    """Файл со scope='file', загруженный через Web UI, не падает при синке и виден в дереве под паролем."""
+    """Файл со scope='file', загруженный через Web UI, не падает при синке и виден на диске заблокированным."""
     server, store, profile, local_dir, pw = env
 
     web_pw = "Web-Only-Password-77!"
@@ -922,14 +961,92 @@ def test_remote_locked_file_from_web_is_never_decrypted_with_master(env):
     assert rep.errors == []
     assert rep.downloaded == 0
     assert rep.skipped_cloud_locked == 1
-    assert not (local_dir / "WebVault" / "passports.pdf").exists()
+    web_file = local_dir / "WebVault" / "passports.pdf"
+    assert web_file.exists()
+    assert web_file.stat().st_size == 0
+    assert is_local_path_locked(web_file)
+    with pytest.raises(PermissionError):
+        web_file.read_bytes()
+    with pytest.raises(PermissionError):
+        web_file.unlink()
 
     tree = {e.rel_path: e for e in engine.build_tree_view(include_remote=True)}
     assert "WebVault/passports.pdf" in tree
     assert tree["WebVault/passports.pdf"].presence == "cloud_locked"
     assert tree["WebVault/passports.pdf"].locked is True
     assert tree["WebVault/passports.pdf"].policy == "cloud_locked"
+    unlock_local_path(web_file)
     engine.close()
+
+
+def test_cfapi_locked_open_prompts_and_re_dehydrates(env):
+    """CFAPI: двойной клик по cloud_locked запрашивает пароль один раз, отдаёт данные и снова закрывает файл."""
+    from desktop_client.cfapi import is_cfapi_supported
+
+    if not is_cfapi_supported():
+        pytest.skip("CFAPI не поддерживается на этой ОС")
+
+    server, store, profile, local_dir, pw = env
+    file_pw = "CFAPI-File-Pass-11!"
+    (local_dir / "VaultDir").mkdir()
+    payload = b"CFAPI_SECRET_CONTENT_" + b"A" * 4096
+    (local_dir / "VaultDir" / "photo.bin").write_bytes(payload)
+
+    prompts: list[tuple[str, str]] = []
+
+    def prompt_cb(rel_path: str, err_text: str):
+        prompts.append((rel_path, err_text))
+        if len(prompts) == 1:
+            return "wrong-pass"
+        return file_pw
+
+    engine = SyncEngine(
+        profile,
+        store,
+        enable_cloud_placeholders=True,
+        on_locked_password_prompt=prompt_cb,
+    )
+    try:
+        engine.connect(pw, start_background=False, run_initial_sync=True)
+        engine.set_policy(
+            "VaultDir",
+            "cloud_locked",
+            is_dir=True,
+            apply_recursive=True,
+            sync_immediately=True,
+            lock_password=file_pw,
+        )
+
+        fpath = local_dir / "VaultDir" / "photo.bin"
+        assert get_on_disk_size(fpath) == 0
+        assert is_dehydrated_placeholder(fpath)
+        assert is_local_path_locked(fpath)
+
+        # Параллельное чтение двумя потоками должно запросить пароль через одну цепочку и отдать байты.
+        out: list[bytes] = []
+        t1 = threading.Thread(target=lambda: out.append(fpath.read_bytes()))
+        t2 = threading.Thread(target=lambda: out.append(fpath.read_bytes()))
+        t1.start()
+        t2.start()
+        t1.join()
+        t2.join()
+
+        assert out == [payload, payload]
+        assert len(prompts) == 2
+        assert prompts[0][1] == ""
+        assert "Неверный" in prompts[1][1]
+
+        # После просмотра файл временно гидрирован, но sync_once сразу закрывает его обратно в 0 Б.
+        assert get_on_disk_size(fpath) == len(payload)
+        engine.sync_once()
+        assert get_on_disk_size(fpath) == 0
+        assert is_dehydrated_placeholder(fpath)
+        assert is_local_path_locked(fpath)
+    finally:
+        fpath = local_dir / "VaultDir" / "photo.bin"
+        if fpath.exists():
+            unlock_local_path(fpath)
+        engine.close()
 
 
 def test_api_client_sign_headers_decodes_percent_encoded_path():
@@ -1145,5 +1262,219 @@ def test_visible_tree_rows_collapse_expand_search_and_filter():
         ("CloudOnly/Inner", 1),
         ("CloudOnly/Inner/archive.bin", 2),
     ]
+
+
+def test_cfapi_locked_cancel_suppresses_folder_cascade_and_ignores_background_procs(env):
+    """Отмена пароля на одном файле в папке не даёт каскада диалогов на соседние файлы."""
+    server, store, profile, local_dir, pw = env
+    file_pw = "Vault-Pass-99!"
+    (local_dir / "Vault").mkdir()
+    (local_dir / "Vault" / "a.txt").write_bytes(b"AAA")
+    (local_dir / "Vault" / "b.txt").write_bytes(b"BBB")
+
+    prompts: list[str] = []
+
+    def prompt_cb(rel_path: str, err_text: str):
+        prompts.append(rel_path)
+        return None  # Пользователь нажал Отмена
+
+    engine = SyncEngine(
+        profile,
+        store,
+        enable_cloud_placeholders=False,
+        on_locked_password_prompt=prompt_cb,
+    )
+    try:
+        engine.connect(pw, start_background=False, run_initial_sync=True)
+        engine.set_policy(
+            "Vault",
+            "cloud_locked",
+            is_dir=True,
+            apply_recursive=True,
+            sync_immediately=True,
+            lock_password=file_pw,
+        )
+
+        # Первый запрос запрашивает пароль и отменяется.
+        with pytest.raises(PermissionError):
+            engine._fetch_for_cfapi("Vault/a.txt")
+        assert prompts == ["Vault/a.txt"]
+
+        # Немедленный запрос соседнего файла из той же папки не должен открывать новый диалог.
+        with pytest.raises(PermissionError):
+            engine._fetch_for_cfapi("Vault/b.txt")
+        assert prompts == ["Vault/a.txt"]
+    finally:
+        for name in ("a.txt", "b.txt"):
+            p = local_dir / "Vault" / name
+            if p.exists():
+                unlock_local_path(p)
+        if (local_dir / "Vault").exists():
+            unlock_local_path(local_dir / "Vault")
+        engine.close()
+
+    # Проверка фильтрации фоновых процессов Windows в cfapi.
+    import ctypes
+    from desktop_client.cfapi import CF_CALLBACK_INFO, CF_PROCESS_INFO, CloudFilesSyncRoot
+
+    proc = CF_PROCESS_INFO()
+    proc.ImagePath = r"\Device\HarddiskVolume3\Windows\System32\dllhost.exe"
+    info = CF_CALLBACK_INFO()
+    info.ProcessInfo = ctypes.addressof(proc)
+    assert CloudFilesSyncRoot._extract_process_name(info) == "dllhost.exe"
+
+
+def test_cloud_locked_deleted_local_folder_is_deleted_in_cloud_not_restored(env):
+    """Удаление локальной подпапки внутри cloud_locked удаляет её в облаке, а не восстанавливает обратно."""
+    server, store, profile, local_dir, pw = env
+    engine = SyncEngine(profile, store, enable_cloud_placeholders=False)
+
+    (local_dir / "Secret").mkdir(parents=True)
+    engine.connect(pw, start_background=False, run_initial_sync=True)
+    engine.set_policy(
+        "Secret",
+        "cloud_locked",
+        is_dir=True,
+        apply_recursive=True,
+        sync_immediately=True,
+        lock_password="File-Secret-Pass-99!",
+    )
+
+    sub_local = local_dir / "Secret" / "SubFolder"
+    sub_remote = server.vault_dir / "Secret" / "SubFolder"
+    sub_local.mkdir()
+    rep_create = engine.sync_once()
+    assert rep_create.errors == []
+    assert sub_remote.is_dir()
+
+    # Удаляем папку локально и запускаем синхронизацию — папка не должна восстанавливаться.
+    sub_local.rmdir()
+    rep_del = engine.sync_once()
+    assert rep_del.errors == []
+    assert not sub_local.exists()
+    assert not sub_remote.exists()
+    assert "Secret/SubFolder" not in engine.db.get_all_folders()
+    engine.close()
+
+
+def test_stop_transfers_cancels_active_sync_and_allows_next_sync(env, monkeypatch):
+    """stop_transfers() прерывает активную передачу, но оставляет диск подключённым для следующих синхронизаций."""
+    from desktop_client.api_client import CancelledError
+
+    server, store, profile, local_dir, pw = env
+    engine = SyncEngine(profile, store, enable_cloud_placeholders=False)
+    engine.connect(pw, start_background=False, run_initial_sync=True)
+
+    target_file = local_dir / "large_upload.bin"
+    target_file.write_bytes(b"payload-for-stop-test" * 50)
+
+    orig_upload = engine.client.upload_container
+    triggered = {"done": False}
+
+    def wrapped_upload(*args, **kwargs):
+        if not triggered["done"]:
+            triggered["done"] = True
+            engine.stop_transfers()
+            cancel_ev = kwargs.get("cancel_event")
+            assert cancel_ev is not None and cancel_ev.is_set()
+            raise CancelledError("Загрузка отменена.")
+        return orig_upload(*args, **kwargs)
+
+    monkeypatch.setattr(engine.client, "upload_container", wrapped_upload)
+
+    with pytest.raises(CancelledError):
+        engine.sync_once()
+
+    assert engine.is_connected is True
+    assert not (server.vault_dir / "large_upload.bin.modalcloud").exists()
+
+    # Следующая синхронизация сбрасывает cancel_event и успешно загружает файл.
+    rep = engine.sync_once()
+    assert rep.errors == []
+    assert rep.uploaded == 1
+    assert (server.vault_dir / "large_upload.bin.modalcloud").is_file()
+    engine.close()
+
+
+def test_new_remote_folders_default_to_cloud_only_without_auto_download(env):
+    """Новые папки из облака автоматически получают cloud_only и не скачиваются на ПК."""
+    server, store, profile, local_dir, pw = env
+    assert profile.auto_cloud_only_new_folders is True
+
+    # 1) Без CFAPI: новая папка и файлы из облака вообще не создаются на диске.
+    (server.vault_dir / "RemoteOnly" / "Sub").mkdir(parents=True)
+    (server.vault_dir / "RemoteOnly" / "Sub" / "big.bin.modalcloud").write_bytes(
+        encrypt_bytes(b"remote-folder-payload", pw, original_name="big.bin", epoch=server.key_id)
+    )
+
+    engine = SyncEngine(profile, store, enable_cloud_placeholders=False)
+    rep = engine.connect(pw, start_background=False, run_initial_sync=True)
+    assert rep.errors == []
+    assert rep.downloaded == 0
+    assert not (local_dir / "RemoteOnly").exists()
+    assert engine.db.get_policies().get("RemoteOnly") == ("cloud_only", True)
+
+    # Локально созданная папка по-прежнему остаётся в режиме both и загружается в облако.
+    (local_dir / "LocalWork").mkdir()
+    (local_dir / "LocalWork" / "note.txt").write_text("hello", encoding="utf-8")
+    rep2 = engine.sync_once()
+    assert rep2.errors == []
+    assert rep2.uploaded == 1
+    assert (local_dir / "LocalWork" / "note.txt").is_file()
+    assert (server.vault_dir / "LocalWork" / "note.txt.modalcloud").is_file()
+
+    # Явный перевод папки в 'both' скачивает её, а новые подпапки внутри неё наследуют 'both'.
+    engine.set_policy("RemoteOnly", "both", is_dir=True, sync_immediately=True)
+    assert (local_dir / "RemoteOnly" / "Sub" / "big.bin").read_bytes() == b"remote-folder-payload"
+
+    (server.vault_dir / "RemoteOnly" / "Sub2").mkdir()
+    (server.vault_dir / "RemoteOnly" / "Sub2" / "next.txt.modalcloud").write_bytes(
+        encrypt_bytes(b"inherited-both", pw, original_name="next.txt", epoch=server.key_id)
+    )
+    rep3 = engine.sync_once()
+    assert rep3.errors == []
+    assert (local_dir / "RemoteOnly" / "Sub2" / "next.txt").read_bytes() == b"inherited-both"
+    engine.close()
+
+
+def test_new_remote_folders_with_cfapi_create_dehydrated_placeholders(env):
+    """С включённым CFAPI новые папки из облака создают только 0-байтные заглушки."""
+    server, store, profile, local_dir, pw = env
+
+    (server.vault_dir / "CloudArchive").mkdir(parents=True)
+    (server.vault_dir / "CloudArchive" / "video.mp4.modalcloud").write_bytes(
+        encrypt_bytes(b"0123456789" * 100, pw, original_name="video.mp4", epoch=server.key_id)
+    )
+
+    engine = SyncEngine(profile, store)
+    rep = engine.connect(pw, start_background=False, run_initial_sync=True)
+    assert rep.errors == []
+    assert rep.downloaded == 0
+    assert (local_dir / "CloudArchive").is_dir()
+    placeholder = local_dir / "CloudArchive" / "video.mp4"
+    assert is_dehydrated_placeholder(placeholder)
+    assert engine.db.get_policies().get("CloudArchive") == ("cloud_only", True)
+    engine.close()
+
+
+def test_new_remote_folders_auto_download_when_setting_disabled(env):
+    """При auto_cloud_only_new_folders=False новые папки из облака скачиваются автоматически."""
+    server, store, profile, local_dir, pw = env
+    profile.auto_cloud_only_new_folders = False
+
+    (server.vault_dir / "AutoDownloadDir").mkdir(parents=True)
+    (server.vault_dir / "AutoDownloadDir" / "doc.txt.modalcloud").write_bytes(
+        encrypt_bytes(b"auto-downloaded", pw, original_name="doc.txt", epoch=server.key_id)
+    )
+
+    engine = SyncEngine(profile, store, enable_cloud_placeholders=False)
+    rep = engine.connect(pw, start_background=False, run_initial_sync=True)
+    assert rep.errors == []
+    assert rep.downloaded == 1
+    assert (local_dir / "AutoDownloadDir" / "doc.txt").read_bytes() == b"auto-downloaded"
+    engine.close()
+
+
+
 
 

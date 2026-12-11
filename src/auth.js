@@ -227,13 +227,27 @@ export async function authFetch(path, options = {}) {
   return response;
 }
 
+async function parseJsonResponse(response, fallbackMessage) {
+  const contentType = response.headers?.get?.('content-type') || '';
+  const text = await response.text();
+  try {
+    return JSON.parse(text);
+  } catch (_) {
+    const looksLikeHtml = contentType.includes('text/html') || /^\s*</.test(text);
+    if (looksLikeHtml) {
+      throw new Error('Сервер API недоступен (получен HTML вместо JSON). Проверьте, что бэкенд запущен и прокси /api настроен.');
+    }
+    throw new Error(fallbackMessage);
+  }
+}
+
 /** Состояние хранилища: настроено ли оно, какая соль и метка используются. */
 export async function fetchVaultStatus() {
   const response = await fetch('/api/auth/status');
   if (!response.ok) {
     throw new Error('Не удалось получить состояние хранилища.');
   }
-  const data = await response.json();
+  const data = await parseJsonResponse(response, 'Некорректный ответ сервера хранилища.');
   if (typeof data.server_time === 'number') {
     session.serverOffset = data.server_time * 1000 - Date.now();
   }
@@ -249,7 +263,7 @@ export async function fetchAuthState() {
   if (!response.ok) {
     throw new Error('Не удалось получить состояние ключа хранилища.');
   }
-  const data = await response.json();
+  const data = await parseJsonResponse(response, 'Некорректный ответ сервера о состоянии ключа.');
   if (data.key_id) session.keyId = data.key_id;
   return data;
 }

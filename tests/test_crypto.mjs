@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { encryptFile, decryptFile } from '../src/crypto.js';
+import { encryptFile, decryptFile, deriveFileKey } from '../src/crypto.js';
 
 const PASSWORD = 'correct-horse-battery';
 
@@ -174,4 +174,22 @@ test('имя файла очищается от опасных символов'
   assert.ok(!result.name.includes('?'));
   assert.ok(!result.name.includes('/'));
   assert.ok(!result.name.includes('\\'));
+});
+
+test('deriveFileKey выводит 256-битный ключ PBKDF2, совместимый с encryptFile/decryptFile', async () => {
+  const randomDerived = await deriveFileKey(PASSWORD);
+  assert.equal(Buffer.from(randomDerived.keyBase64, 'base64').length, 32);
+  assert.equal(Buffer.from(randomDerived.saltBase64, 'base64').length, 16);
+  assert.equal(randomDerived.iterations, 600000);
+
+  const file = makeFile('bridge.txt', 'прямой перенос без трафика');
+  const { envelope, ciphertext } = await encryptToParts(file, PASSWORD);
+  const derivedForEnvelope = await deriveFileKey(PASSWORD, envelope.salt, envelope.iterations);
+  assert.equal(derivedForEnvelope.saltBase64, envelope.salt);
+
+  const rawKey = Buffer.from(derivedForEnvelope.keyBase64, 'base64');
+  const aesKey = await crypto.subtle.importKey('raw', rawKey, { name: 'AES-GCM' }, false, ['decrypt']);
+  const iv = Buffer.from(envelope.iv, 'base64');
+  const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv, tagLength: 128 }, aesKey, ciphertext);
+  assert.equal(new TextDecoder().decode(plain), 'прямой перенос без трафика');
 });

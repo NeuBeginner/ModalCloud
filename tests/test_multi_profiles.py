@@ -198,3 +198,26 @@ def test_build_modal_storage_url_and_chrome_profile_matching(tmp_path: Path, mon
     assert ok is True
     assert "Profile 141" in msg
     assert launched == [[str(fake_chrome), "--profile-directory=Profile 141", url]]
+
+
+def test_get_modal_profile_credentials(tmp_path: Path):
+    from desktop_client.modal_profiles import get_modal_profile_credentials
+
+    toml = tmp_path / ".modal.toml"
+    toml.write_text(
+        """
+[neubeginner]
+token_id = "ak-neu"
+token_secret = "as-neu"
+
+[usgoogl202612]
+token_id = "ak-12"
+token_secret = "as-12"
+active = true
+""".strip(),
+        encoding="utf-8",
+    )
+
+    assert get_modal_profile_credentials("usgoogl202612", toml) == ("ak-12", "as-12")
+    assert get_modal_profile_credentials("NEUBEGINNER", toml) == ("ak-neu", "as-neu")
+    assert get_modal_profile_credentials("missing", toml) is None

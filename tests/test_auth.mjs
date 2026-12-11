@@ -84,3 +84,20 @@ test('в подпись попадает путь без query-строки', ()
   assert.equal(requestPath('/api/preview/file.txt?meta=1'), '/api/preview/file.txt');
   assert.equal(requestPath('/'), '/');
 });
+
+test('fetchVaultStatus выдаёт понятную ошибку, если вместо JSON пришёл HTML', async () => {
+  const { fetchVaultStatus } = await import('../src/auth.js');
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async () => new Response('<!doctype html><html></html>', {
+    status: 200,
+    headers: { 'content-type': 'text/html; charset=utf-8' }
+  });
+  try {
+    await assert.rejects(
+      () => fetchVaultStatus(),
+      /Сервер API недоступен \(получен HTML вместо JSON\)/
+    );
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});

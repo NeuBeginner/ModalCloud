@@ -54,9 +54,23 @@ export function joinCloudPath(...parts) {
     .join('/');
 }
 
+const utf8Encoder = new TextEncoder();
+const utf8Decoder = new TextDecoder();
+
+function truncateUtf8Bytes(text, maxBytes) {
+  const bytes = utf8Encoder.encode(text);
+  if (bytes.length <= maxBytes) return text;
+  let end = maxBytes;
+  // Откатываемся до начала последнего полного символа UTF-8.
+  while (end > 0 && (bytes[end] & 0xc0) === 0x80) {
+    end -= 1;
+  }
+  return utf8Decoder.decode(bytes.subarray(0, end));
+}
+
 /**
  * Безопасное имя объекта — повторяет правила сервера (sanitize_filename):
- * только буквы, цифры, точка, дефис, подчёркивание и пробел, без краёв.
+ * только буквы, цифры, точка, дефис, подчёркивание и пробел, до 200 байт UTF-8.
  */
 export function sanitizeCloudName(name) {
   const base = String(name ?? '').split(/[\\/]/).pop() || '';
@@ -64,16 +78,26 @@ export function sanitizeCloudName(name) {
     .filter((char) => /[\p{L}\p{N}._\- ]/u.test(char))
     .join('')
     .replace(/^[. ]+|[. ]+$/g, '');
-  return clean.slice(0, 200);
+  const suffix = '.modalcloud';
+  if (clean.toLowerCase().endsWith(suffix) && clean.length > suffix.length) {
+    const stem = clean.slice(0, -suffix.length).replace(/[. ]+$/g, '');
+    const trimmedStem = truncateUtf8Bytes(stem, 200 - suffix.length).replace(/[. ]+$/g, '') || 'vault_file';
+    return `${trimmedStem}${clean.slice(-suffix.length)}`;
+  }
+  return truncateUtf8Bytes(clean, 200).replace(/[. ]+$/g, '');
 }
 
-/** Имя контейнера для локального файла: безопасное имя с суффиксом .modalcloud. */
+/** Имя контейнера для локального файла: безопасное имя с суффиксом .modalcloud (до 200 байт UTF-8). */
 export function containerNameFor(filename) {
   const base = String(filename ?? '').split(/[\\/]/).pop() || 'file';
   const clean = sanitizeCloudName(base) || 'vault_file';
   const suffix = '.modalcloud';
-  // Суффикс важнее длины: имя обрезается так, чтобы .modalcloud сохранился.
-  const trimmed = clean.length > 200 - suffix.length ? clean.slice(0, 200 - suffix.length) : clean;
+  if (clean.toLowerCase().endsWith(suffix) && clean.length > suffix.length) {
+    const stem = clean.slice(0, -suffix.length).replace(/[. ]+$/g, '');
+    const trimmed = truncateUtf8Bytes(stem, 200 - suffix.length).replace(/[. ]+$/g, '') || 'vault_file';
+    return `${trimmed}${suffix}`;
+  }
+  const trimmed = truncateUtf8Bytes(clean, 200 - suffix.length).replace(/[. ]+$/g, '') || 'vault_file';
   return `${trimmed}${suffix}`;
 }
 

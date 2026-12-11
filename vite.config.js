@@ -12,5 +12,11 @@ export default defineConfig({
     proxy: {
       '/api': API_TARGET
     }
+  },
+  preview: {
+    // Прокси для `vite preview`, чтобы /api не падал в SPA fallback index.html.
+    proxy: {
+      '/api': API_TARGET
+    }
   }
 });

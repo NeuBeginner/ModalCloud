@@ -59,6 +59,14 @@ test('контейнер получает безопасное имя с суф�
   assert.equal(containerNameFor('a/b/c.txt'), 'c.txt.modalcloud');
   assert.ok(containerNameFor('x'.repeat(300)).endsWith('.modalcloud'));
   assert.ok(containerNameFor('x'.repeat(300)).length <= 200);
+
+  const longCyrillic =
+    'Китайское облачное хранилище данных Yunpan 360. 36 Терабайт в облаке бесплатно Хотите Легко Блог RomWeb реальное использование технологий.html';
+  const cleanCyrillic = sanitizeCloudName(longCyrillic);
+  assert.ok(Buffer.byteLength(cleanCyrillic, 'utf8') <= 200);
+  const containerCyrillic = containerNameFor(longCyrillic);
+  assert.ok(containerCyrillic.endsWith('.modalcloud'));
+  assert.ok(Buffer.byteLength(containerCyrillic, 'utf8') <= 200);
 });
 
 test('облачный путь зеркалит локальную структуру папки', () => {

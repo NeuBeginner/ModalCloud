@@ -52,6 +52,7 @@ from .state_db import (
     SyncStateDB,
     VaultProfile,
     has_child_policy,
+    has_explicit_non_root_policy,
     resolve_effective_policy,
 )
 from .cfapi import (
@@ -62,8 +63,11 @@ from .cfapi import (
     is_placeholder,
 )
 from .windows_integration import (
+    is_local_path_locked,
+    lock_local_path,
     mount_drive_letter,
     move_to_windows_recycle_bin,
+    unlock_local_path,
     unmount_drive_letter,
 )
 
@@ -105,6 +109,7 @@ class SyncReport:
     folders_created_remote: int = 0
     folders_created_local: int = 0
     errors: list[str] = field(default_factory=list)
+    missing_lock_password_paths: list[str] = field(default_factory=list)
     downloaded_bytes: int = 0
     uploaded_bytes: int = 0
 
@@ -125,6 +130,8 @@ class SyncReport:
         self.uploaded_bytes += other.uploaded_bytes
         if other.errors:
             self.errors.extend(other.errors)
+        if other.missing_lock_password_paths:
+            self.missing_lock_password_paths.extend(other.missing_lock_password_paths)
 
 
 @dataclass(slots=True)
@@ -242,20 +249,26 @@ class SyncEngine:
         on_status: Optional[Callable[[str], None]] = None,
         on_progress: Optional[Callable[[str, int, int], None]] = None,
         on_sync_done: Optional[Callable[[SyncReport], None]] = None,
+        on_locked_access: Optional[Callable[[str], None]] = None,
+        on_locked_password_prompt: Optional[Callable[[str, str], Optional[str]]] = None,
         enable_cloud_placeholders: Optional[bool] = None,
-        max_workers: int = 4,
+        max_workers: int = 8,
     ):
         self.profile = profile
         self.profile_store = profile_store or ProfileStore()
         self.local_root = Path(profile.local_dir).resolve()
         self.db = SyncStateDB(self.profile_store.db_path_for(profile.profile_id))
         self.client = ModalCloudClient(profile.server_url)
-        self.max_workers = max(1, int(max_workers or 4))
+        self.max_workers = max(1, int(max_workers or 8))
 
         self.on_log = on_log
         self.on_status = on_status
         self.on_progress = on_progress
         self.on_sync_done = on_sync_done
+        self.on_locked_access = on_locked_access
+        self.on_locked_password_prompt = on_locked_password_prompt
+        self._cancelled_locked_fetch: dict[str, float] = {}
+        self._cancelled_locked_fetch_dirs: dict[str, float] = {}
 
         self._master_password: Optional[str] = None
         self._connected = False
@@ -266,6 +279,7 @@ class SyncEngine:
         self._cancel_event = threading.Event()
         self._stop_event = threading.Event()
         self._wake_event = threading.Event()
+        self._is_transferring = False
 
         self._observer: Optional[Observer] = None
         self._bg_thread: Optional[threading.Thread] = None
@@ -283,10 +297,22 @@ class SyncEngine:
         self._force_dehydrate_targets: set[str] = set()
         self._pending_lock_pw_lock = threading.Lock()
         self._pending_lock_passwords: dict[str, str] = {}
+        self._session_lock_passwords: dict[str, str] = {}
+        self._acl_lock = threading.Lock()
 
     @property
     def is_connected(self) -> bool:
         return self._connected
+
+    @property
+    def is_transferring(self) -> bool:
+        return self._is_transferring
+
+    def stop_transfers(self) -> None:
+        """Принудительно останавливает текущую закачку в облако или скачивание из облака без отсоединения диска."""
+        self._cancel_event.set()
+        self.log("Запрошена принудительная остановка передачи файлов...")
+        self._emit_status("Остановка передачи...")
 
     def log(self, message: str) -> None:
         if self.on_log:
@@ -420,6 +446,7 @@ class SyncEngine:
                     sync_root_id=self.profile.profile_id,
                     log_cb=self.log,
                     hydrated_cb=self._on_cfapi_hydrated,
+                    is_locked_cb=self._is_rel_locked,
                 )
                 cf_root.connect()
                 self._cf_root = cf_root
@@ -480,6 +507,7 @@ class SyncEngine:
             self._master_password = None
             with self._pending_lock_pw_lock:
                 self._pending_lock_passwords.clear()
+                self._session_lock_passwords.clear()
             self.client.clear_credentials()
 
             if self.mounted_drive:
@@ -556,7 +584,11 @@ class SyncEngine:
                 try:
                     self.sync_once()
                 except CancelledError:
-                    break
+                    if self._stop_event.is_set() or not self._connected:
+                        break
+                    self.log("Передача файлов принудительно остановлена пользователем.")
+                    self._emit_status("Передача остановлена (диск подключён)")
+                    self._cancel_event.clear()
                 except Exception as exc:
                     self.log(f"Ошибка фоновой синхронизации: {exc}")
                     self._emit_status(f"Ошибка: {exc}")
@@ -597,14 +629,21 @@ class SyncEngine:
         """Сбрасывает кэш файлов, которые ранее не удалось расшифровать."""
         self._decrypt_failed.clear()
 
+    def _is_rel_locked(self, rel_path: str) -> bool:
+        """Возвращает True, если файл защищён отдельным паролем (cloud_locked)."""
+        norm = normalize_rel_path(rel_path)
+        rec = self.db.get_item(norm)
+        if rec and rec.state == "cloud_locked":
+            return True
+        return resolve_effective_policy(norm, self.db.get_policies()) == "cloud_locked"
+
     def _fetch_for_cfapi(self, rel_path: str) -> bytes:
         """Скачивает и расшифровывает файл по требованию Windows Cloud Files API."""
         if not self._master_password:
             raise RuntimeError("Мастер-пароль отсутствует (диск отсоединён).")
         norm = normalize_rel_path(rel_path)
         rec = self.db.get_item(norm)
-        if rec and rec.state == "cloud_locked":
-            raise PermissionError("Файл защищён отдельным паролем. Откройте его через ModalCloud Drive.")
+        eff_pol = resolve_effective_policy(norm, self.db.get_policies())
         if rec is None:
             # Если файл открыли сразу после переименования, до завершения sync_once,
             # ищем его исходный путь среди ожидающих перемещений.
@@ -618,10 +657,82 @@ class SyncEngine:
             if cand != norm:
                 rec = self.db.get_item(cand)
         cloud_path = (rec.cloud_path if rec and rec.cloud_path else None) or predict_cloud_path(norm, self.profile.cloud_base)
+
+        if (rec and rec.state == "cloud_locked") or eff_pol == "cloud_locked":
+            now = time.monotonic()
+            parent_dir = norm.rsplit("/", 1)[0] if "/" in norm else ""
+            last_cancel = self._cancelled_locked_fetch.get(norm, 0.0)
+            last_dir_cancel = self._cancelled_locked_fetch_dirs.get(parent_dir, 0.0)
+            if now - last_cancel < 3.0 or now - last_dir_cancel < 5.0:
+                raise PermissionError("Ввод пароля отменён.")
+            if self.on_locked_password_prompt:
+                raw: Optional[bytes] = None
+                err_msg = ""
+                while True:
+                    pw = self.on_locked_password_prompt(norm, err_msg)
+                    if not pw:
+                        cancel_ts = time.monotonic()
+                        self._cancelled_locked_fetch[norm] = cancel_ts
+                        self._cancelled_locked_fetch_dirs[parent_dir] = cancel_ts
+                        raise PermissionError("Ввод пароля отменён.")
+                    if raw is None:
+                        self.log(f"Подгрузка защищённого файла: {norm}")
+                        raw = self.client.download_container(cloud_path, cancel_event=self._cancel_event)
+                    try:
+                        decrypted = decrypt_container(raw, pw)
+                        self._schedule_locked_re_dehydrate(
+                            norm,
+                            len(decrypted.data),
+                            rec.cloud_modified if rec else None,
+                        )
+                        return decrypted.data
+                    except ValueError:
+                        err_msg = "Неверный пароль. Попробуйте ещё раз."
+            if self.on_locked_access:
+                cb = self.on_locked_access
+                threading.Thread(target=lambda: cb(norm), daemon=True).start()
+            raise PermissionError("Файл защищён отдельным паролем. Введите пароль в ModalCloud Drive.")
+
         self.log(f"Подгрузка по запросу: {norm}")
         raw = self.client.download_container(cloud_path, cancel_event=self._cancel_event)
         decrypted = decrypt_container(raw, self._master_password)
         return decrypted.data
+
+    def _schedule_locked_re_dehydrate(
+        self,
+        rel_path: str,
+        plain_size: int,
+        modified: Optional[int],
+        retries_left: int = 6,
+    ) -> None:
+        """Через несколько секунд возвращает временно открытый файл в состояние заблокированного placeholder."""
+        def _re_lock() -> None:
+            if not self._connected or self._cf_root is None:
+                return
+            try:
+                rec = self.db.get_item(rel_path)
+                pol = resolve_effective_policy(rel_path, self.db.get_policies())
+                if (rec and rec.state == "cloud_locked") or pol == "cloud_locked":
+                    self._ensure_locked_placeholder(
+                        rel_path,
+                        plain_size=plain_size,
+                        modified=modified,
+                    )
+                    self.log(f"Файл снова закрыт (0 Б на диске): {rel_path}")
+            except OSError:
+                if retries_left > 0:
+                    self._schedule_locked_re_dehydrate(
+                        rel_path,
+                        plain_size,
+                        modified,
+                        retries_left=retries_left - 1,
+                    )
+            except Exception:
+                pass
+
+        t = threading.Timer(8.0, _re_lock)
+        t.daemon = True
+        t.start()
 
     def _on_cfapi_hydrated(self, rel_path: str, plain_size: int) -> None:
         norm = normalize_rel_path(rel_path)
@@ -645,10 +756,22 @@ class SyncEngine:
             base_path = Path(dirpath)
             if base_path != self.local_root:
                 rel = self.to_rel_path(base_path)
-                if rel:
+                if rel and rel not in folders:
                     try:
                         st = base_path.stat()
                         folders[rel] = LocalEntry(rel_path=rel, is_dir=True, mtime_ns=st.st_mtime_ns)
+                    except OSError:
+                        pass
+
+            # Регистрируем дочерние папки заранее: если папка заблокирована ACL,
+            # os.walk не сможет зайти внутрь, но сама папка должна остаться в списке.
+            for d in dirnames:
+                dpath = base_path / d
+                drel = self.to_rel_path(dpath)
+                if drel and drel not in folders:
+                    try:
+                        st = dpath.stat()
+                        folders[drel] = LocalEntry(rel_path=drel, is_dir=True, mtime_ns=st.st_mtime_ns)
                     except OSError:
                         pass
 
@@ -719,18 +842,30 @@ class SyncEngine:
             return True
         return remote.size != base.cloud_size or remote.modified != base.cloud_modified
 
+    def set_session_lock_password(self, rel_path: str, password: str) -> None:
+        """Запоминает пароль защищённой папки в памяти на время текущей подключённой сессии."""
+        norm = normalize_rel_path(rel_path)
+        with self._pending_lock_pw_lock:
+            if password:
+                self._session_lock_passwords[norm] = password
+            else:
+                self._session_lock_passwords.pop(norm, None)
+
     def _find_pending_lock_password(self, rel_path: str) -> Optional[str]:
         """Ищет пароль шифрования для пути или его родительских папок в памяти."""
         norm = normalize_rel_path(rel_path)
         with self._pending_lock_pw_lock:
-            cur = norm
-            while cur:
-                if cur in self._pending_lock_passwords:
-                    return self._pending_lock_passwords[cur]
-                if "/" not in cur:
-                    break
-                cur = cur.rsplit("/", 1)[0]
-            return self._pending_lock_passwords.get("")
+            for store in (self._pending_lock_passwords, self._session_lock_passwords):
+                cur = norm
+                while cur:
+                    if cur in store:
+                        return store[cur]
+                    if "/" not in cur:
+                        break
+                    cur = cur.rsplit("/", 1)[0]
+                if "" in store:
+                    return store[""]
+            return None
 
     def _upload_container_bytes(
         self,
@@ -939,16 +1074,96 @@ class SyncEngine:
         else:
             target.unlink(missing_ok=True)
 
+    def _unlock_parent_chain(self, rel_path: str) -> None:
+        """Снимает блокировку ACL с родительских каталогов для служебной записи."""
+        parts = normalize_rel_path(rel_path).split("/")[:-1]
+        cur = self.local_root
+        for part in parts:
+            cur = cur / part
+            if cur.exists() and is_local_path_locked(cur):
+                unlock_local_path(cur)
+
+    def _unlock_and_delete_local(self, rel_path: str, *, is_dir: bool = False) -> None:
+        """Снимает блокировку ACL и удаляет локальную заглушку/папку (без Корзины)."""
+        with self._acl_lock:
+            self._unlock_parent_chain(rel_path)
+            target = self.local_root / rel_path
+            if not target.exists():
+                return
+            self.suppression.suppress(rel_path)
+            if is_dir or target.is_dir():
+                for root_dir, dirs, files in os.walk(target, topdown=True):
+                    rp = Path(root_dir)
+                    unlock_local_path(rp)
+                    for d in dirs:
+                        unlock_local_path(rp / d)
+                    for f in files:
+                        unlock_local_path(rp / f)
+                unlock_local_path(target)
+                shutil.rmtree(target, ignore_errors=True)
+            else:
+                unlock_local_path(target)
+                target.unlink(missing_ok=True)
+
+    def _ensure_locked_placeholder(
+        self,
+        rel_path: str,
+        *,
+        plain_size: Optional[int] = None,
+        modified: Optional[int] = None,
+    ) -> Path:
+        """Создаёт/обновляет видимую 0-байтную заглушку без открытых данных и блокирует её ACL."""
+        with self._acl_lock:
+            self._unlock_parent_chain(rel_path)
+            fpath = self.local_root / rel_path
+            fpath.parent.mkdir(parents=True, exist_ok=True)
+            if fpath.exists():
+                unlock_local_path(fpath)
+            if self._cf_root is not None:
+                if fpath.exists():
+                    if not is_dehydrated_placeholder(fpath):
+                        self.suppression.suppress(rel_path)
+                        self._cf_root.dehydrate_file(rel_path, file_identity=rel_path)
+                    elif plain_size is not None or modified is not None:
+                        try:
+                            self.suppression.suppress(rel_path)
+                            self._cf_root.update_placeholder_metadata(
+                                rel_path,
+                                max(0, int(plain_size or 0)),
+                                int(modified or time.time()) * 1_000_000_000,
+                                dehydrate=True,
+                            )
+                        except Exception:
+                            pass
+                else:
+                    self.suppression.suppress(rel_path)
+                    self._cf_root.create_placeholder(
+                        rel_path,
+                        file_size=max(0, int(plain_size or 0)),
+                        mtime_ns=int(modified or time.time()) * 1_000_000_000,
+                    )
+            else:
+                need_write = not fpath.exists()
+                if not need_write:
+                    try:
+                        need_write = fpath.stat().st_size != 0
+                    except OSError:
+                        need_write = True
+                if need_write:
+                    self.suppression.suppress(rel_path)
+                    fpath.write_bytes(b"")
+            lock_local_path(fpath, allow_cfapi_fetch=(self._cf_root is not None))
+            return fpath
+
     def _prune_empty_local_parents(self, rel_path: str, policies: dict) -> None:
-        """Удаляет пустые локальные каталоги вверх, если они под политикой cloud_only или cloud_locked."""
+        """Удаляет пустые локальные каталоги вверх, если они под политикой cloud_only (без CFAPI)."""
         parts = normalize_rel_path(rel_path).split("/")[:-1]
         while parts:
             dir_rel = "/".join(parts)
             pol = resolve_effective_policy(dir_rel, policies)
-            if pol not in ("cloud_only", "cloud_locked"):
+            if pol != "cloud_only":
                 break
-            blocked = {"both", "local_only"} if pol == "cloud_only" else {"both", "local_only", "cloud_only"}
-            if has_child_policy(dir_rel, policies, blocked):
+            if has_child_policy(dir_rel, policies, {"both", "local_only"}):
                 break
             dir_path = self.local_root / dir_rel
             if dir_path.is_dir():
@@ -969,6 +1184,16 @@ class SyncEngine:
             raise RuntimeError("Диск не подключён.")
 
         with self._sync_lock:
+            if self._stop_event.is_set():
+                raise CancelledError("Синхронизация остановлена.")
+            self._cancel_event.clear()
+            self._is_transferring = True
+            try:
+                return self._sync_once_locked()
+            finally:
+                self._is_transferring = False
+
+    def _sync_once_locked(self) -> SyncReport:
             report = SyncReport()
             self._emit_status("Сверка файлов...")
 
@@ -1100,13 +1325,23 @@ class SyncEngine:
                 with self._queue_lock:
                     self._queue_state = None
 
-            # Чистим пустые папки в cloud_locked и cloud_only (для cloud_only — только если placeholders отключены).
+            # Чистим пустые папки в cloud_only (только если placeholders отключены).
+            # Папки в cloud_locked остаются видимыми на диске и блокируются ACL снизу вверх.
             for f_rel in sorted(list(local_folders.keys()), key=lambda s: s.count("/"), reverse=True):
                 pol = resolve_effective_policy(f_rel, policies)
-                if pol == "cloud_locked" or (pol == "cloud_only" and self._cf_root is None):
-                    blocked = {"both", "local_only"} if pol == "cloud_only" else {"both", "local_only", "cloud_only"}
-                    if not has_child_policy(f_rel, policies, blocked):
+                if pol == "cloud_only" and self._cf_root is None:
+                    if not has_child_policy(f_rel, policies, {"both", "local_only"}):
                         self._prune_empty_local_parents(f"{f_rel}/_", policies)
+
+            # Папки в cloud_locked всегда остаются открытыми для входа и просмотра списка файлов;
+            # если ранее на папку был поставлен ACL-замок — снимаем его.
+            all_known_folders = set(local_folders.keys()) | {
+                fr.rel_path for fr in self.db.get_all_folders().values()
+            }
+            for f_rel in sorted(all_known_folders, key=lambda s: s.count("/"), reverse=True):
+                dir_path = self.local_root / f_rel
+                if dir_path.is_dir() and is_local_path_locked(dir_path):
+                    unlock_local_path(dir_path)
 
             self.db.set_meta("last_sync_at", str(int(time.time())))
             self.last_report = report
@@ -1673,6 +1908,18 @@ class SyncEngine:
             if rem is None:
                 rem = remote_folders.get(dir_rel)
 
+            if (
+                getattr(self.profile, "auto_cloud_only_new_folders", True)
+                and rem is not None
+                and loc is None
+                and base_rec is None
+                and not has_explicit_non_root_policy(dir_rel, policies)
+            ):
+                self.db.set_policy(dir_rel, "cloud_only", is_dir=True, clear_children=False)
+                policies[dir_rel] = ("cloud_only", True)
+                pol = "cloud_only"
+                self.log(f"Новая папка в облаке оставлена только в облаке: {dir_rel}")
+
             if pol == "local_only":
                 if loc is not None:
                     if rem is not None and not has_child_policy(dir_rel, policies, {"both", "cloud_only", "cloud_locked"}):
@@ -1690,24 +1937,33 @@ class SyncEngine:
             if pol == "cloud_locked":
                 need_local_tree = has_child_policy(dir_rel, policies, {"both", "local_only", "cloud_only"})
                 if rem is not None:
-                    if loc is not None and not need_local_tree:
-                        target_dir = self.local_root / dir_rel
-                        try:
-                            has_any = any(not is_ignored_name(p.name) for p in target_dir.iterdir())
-                            if not has_any:
-                                self._delete_local_path(dir_rel, is_dir=True)
-                        except OSError:
-                            pass
+                    if loc is None:
+                        if base_rec and base_rec.state in ("cloud_locked", "synced"):
+                            # Папка была удалена локально.
+                            self.client.delete_folder(rem.path, use_trash=self.profile.trash_on_cloud_delete)
+                            self.db.delete_folder(dir_rel)
+                            continue
+                        with self._acl_lock:
+                            self._unlock_parent_chain(dir_rel)
+                            self.suppression.suppress(dir_rel)
+                            (self.local_root / dir_rel).mkdir(parents=True, exist_ok=True)
+                        report.folders_created_local += 1
                     self.db.upsert_folder(
                         SyncFolderRecord(dir_rel, rem.path, self._cloud_rel_for(rem.path), "cloud_locked", int(time.time()))
                     )
                 elif loc is not None:
-                    full_c = predict_cloud_folder_path(dir_rel, self.profile.cloud_base)
-                    self.client.create_folder(full_c)
-                    report.folders_created_remote += 1
-                    self.db.upsert_folder(
-                        SyncFolderRecord(dir_rel, full_c, self._cloud_rel_for(full_c), "cloud_locked", int(time.time()))
-                    )
+                    if base_rec and base_rec.state == "cloud_locked":
+                        if not need_local_tree:
+                            self._unlock_and_delete_local(dir_rel, is_dir=True)
+                            report.deleted_local += 1
+                        self.db.delete_folder(dir_rel)
+                    else:
+                        full_c = predict_cloud_folder_path(dir_rel, self.profile.cloud_base)
+                        self.client.create_folder(full_c)
+                        report.folders_created_remote += 1
+                        self.db.upsert_folder(
+                            SyncFolderRecord(dir_rel, full_c, self._cloud_rel_for(full_c), "cloud_locked", int(time.time()))
+                        )
                 elif base_rec:
                     self.db.delete_folder(dir_rel)
                 continue
@@ -1810,17 +2066,33 @@ class SyncEngine:
     ) -> None:
         # -------- Автозащита файлов, зашифрованных отдельным паролем (scope == 'file') --------
         # Независимо от локальной политики не пытаемся скачивать и расшифровывать их мастер-паролем.
+        # Оставляем на диске видимую заблокированную 0-байтную заглушку / placeholder (без открытых данных).
         if remote is not None and remote.locked and policy != "cloud_locked":
-            if local is not None and local.is_dehydrated:
-                self._unlink_local_file_permanent(rel_path)
+            fpath = self.local_root / rel_path
+            parent_dir = fpath.parent
+            parent_locked = parent_dir.exists() and is_local_path_locked(parent_dir)
+            need_placeholder = True
+            if local is not None and (
+                local.is_dehydrated
+                or (is_local_path_locked(fpath) and local.on_disk_size == 0)
+            ):
+                need_placeholder = False
+            elif base is not None and base.state == "cloud_locked" and parent_locked:
+                need_placeholder = False
+            if need_placeholder:
+                self._ensure_locked_placeholder(
+                    rel_path,
+                    plain_size=base.local_size if base else remote.size,
+                    modified=remote.modified,
+                )
             self.db.upsert_item(
                 SyncItemRecord(
                     rel_path=rel_path,
                     cloud_path=remote.path,
                     cloud_rel_path=self._cloud_rel_for(remote.path),
-                    local_size=local.size if (local and not local.is_dehydrated) else (base.local_size if base else None),
-                    local_mtime_ns=local.mtime_ns if (local and not local.is_dehydrated) else None,
-                    local_sha256=base.local_sha256 if (local and not local.is_dehydrated and base) else None,
+                    local_size=base.local_size if base else None,
+                    local_mtime_ns=None,
+                    local_sha256=None,
                     cloud_size=remote.size,
                     cloud_modified=remote.modified,
                     state="cloud_locked",
@@ -1833,22 +2105,34 @@ class SyncEngine:
         # -------- Режим: В ОБЛАКЕ ПОД ПАРОЛЕМ (cloud_locked) --------
         if policy == "cloud_locked":
             lock_pw = self._find_pending_lock_password(rel_path)
-            if local is not None and not local.is_dehydrated:
+            fpath = self.local_root / rel_path
+            has_open_local = (
+                local is not None
+                and not local.is_dehydrated
+                and not is_local_path_locked(fpath)
+                and not (base is not None and base.state == "cloud_locked" and remote is not None and remote.locked)
+                and (base is None or base.state != "cloud_locked" or local.size > 0)
+            )
+            if has_open_local:
                 if lock_pw:
-                    plaintext = (self.local_root / rel_path).read_bytes()
+                    plaintext = fpath.read_bytes()
                     rec = self._upload_locked_bytes(
                         rel_path,
                         plaintext,
                         lock_pw,
                         local_size=len(plaintext),
                     )
-                    self._unlink_local_file_permanent(rel_path)
-                    self._prune_empty_local_parents(rel_path, policies)
+                    self._ensure_locked_placeholder(
+                        rel_path,
+                        plain_size=len(plaintext),
+                        modified=rec.cloud_modified,
+                    )
                     report.uploaded += 1
                     report.uploaded_bytes += rec.cloud_size or 0
                     report.skipped_cloud_locked += 1
-                    self.log(f"Зашифрован паролем и оставлен только в облаке: {rel_path}")
+                    self.log(f"Зашифрован паролем и заблокирован на диске: {rel_path}")
                 else:
+                    report.missing_lock_password_paths.append(rel_path)
                     report.errors.append(
                         f"Файл «{rel_path}» находится в защищённой папке: задайте пароль в ModalCloud Drive для шифрования."
                     )
@@ -1871,18 +2155,33 @@ class SyncEngine:
                         lock_pw,
                         local_size=len(decrypted.data),
                     )
-                    if local is not None:
-                        self._unlink_local_file_permanent(rel_path)
-                        self._prune_empty_local_parents(rel_path, policies)
+                    self._ensure_locked_placeholder(
+                        rel_path,
+                        plain_size=len(decrypted.data),
+                        modified=rec.cloud_modified,
+                    )
                     report.uploaded += 1
                     report.uploaded_bytes += rec.cloud_size or 0
                     report.skipped_cloud_locked += 1
-                    self.log(f"Перешифрован отдельным паролем в облаке: {rel_path}")
+                    self.log(f"Перешифрован отдельным паролем и заблокирован на диске: {rel_path}")
                     return
 
-                if local is not None:
-                    self._unlink_local_file_permanent(rel_path)
-                    self._prune_empty_local_parents(rel_path, policies)
+                parent_dir = fpath.parent
+                parent_locked = parent_dir.exists() and is_local_path_locked(parent_dir)
+                need_placeholder = True
+                if local is not None and (
+                    local.is_dehydrated
+                    or (is_local_path_locked(fpath) and local.on_disk_size == 0)
+                ):
+                    need_placeholder = False
+                elif base is not None and base.state == "cloud_locked" and parent_locked:
+                    need_placeholder = False
+                if need_placeholder:
+                    self._ensure_locked_placeholder(
+                        rel_path,
+                        plain_size=base.local_size if base else remote.size,
+                        modified=remote.modified,
+                    )
                 self.db.upsert_item(
                     SyncItemRecord(
                         rel_path=rel_path,
@@ -1900,8 +2199,13 @@ class SyncEngine:
                 report.skipped_cloud_locked += 1
                 return
 
+            if base is not None and base.state == "cloud_locked":
+                self._unlock_and_delete_local(rel_path, is_dir=False)
+                self.db.delete_item(rel_path)
+                report.deleted_local += 1
+                return
             if local is not None and local.is_dehydrated:
-                self._unlink_local_file_permanent(rel_path)
+                self._unlock_and_delete_local(rel_path, is_dir=False)
             if base is not None:
                 self.db.delete_item(rel_path)
             return
@@ -2368,6 +2672,8 @@ class SyncEngine:
         if policy == "cloud_locked" and lock_password:
             with self._pending_lock_pw_lock:
                 self._pending_lock_passwords[norm] = lock_password
+                if is_dir:
+                    self._session_lock_passwords[norm] = lock_password
         if sync_immediately and self._connected:
             try:
                 return self.sync_once()
@@ -2465,9 +2771,25 @@ class SyncEngine:
                 decrypted = decrypt_container(raw, password)
                 unlocked.append((mapped_rel, rf, decrypted.data))
 
+            if is_dir:
+                target_dir = self.local_root / norm if norm else self.local_root
+                self._unlock_parent_chain(f"{norm}/_" if norm else "_")
+                if target_dir.is_dir():
+                    unlock_local_path(target_dir)
+                    for root_dir, dirs, files in os.walk(target_dir, topdown=True):
+                        rp = Path(root_dir)
+                        unlock_local_path(rp)
+                        for d in dirs:
+                            unlock_local_path(rp / d)
+                        for f in files:
+                            unlock_local_path(rp / f)
+
             for mapped_rel, rf, plaintext in unlocked:
+                self._unlock_parent_chain(mapped_rel)
+                dest = self.local_root / mapped_rel
+                if dest.exists():
+                    unlock_local_path(dest)
                 if new_policy == "local_only":
-                    dest = self.local_root / mapped_rel
                     dest.parent.mkdir(parents=True, exist_ok=True)
                     self.suppression.suppress(mapped_rel)
                     tmp = dest.with_name(f".modalcloud_tmp_{os.getpid()}_{int(time.time() * 1000)}")
@@ -2532,7 +2854,10 @@ class SyncEngine:
                             )
                         )
                     else:
-                        # cloud_only: удаляем старую запись cloud_locked, чтобы sync_once создал placeholder.
+                        # cloud_only: без CFAPI убираем заглушку; с CFAPI sync_once обновит placeholder.
+                        if self._cf_root is None and dest.exists():
+                            self.suppression.suppress(mapped_rel)
+                            dest.unlink(missing_ok=True)
                         self.db.upsert_item(
                             SyncItemRecord(
                                 rel_path=mapped_rel,
@@ -2630,7 +2955,7 @@ class SyncEngine:
             )
             if rem and rem.locked and eff != "cloud_locked":
                 eff = "cloud_locked"
-            if is_locked and (not loc or loc.is_dehydrated):
+            if is_locked and (not loc or loc.is_dehydrated or is_local_path_locked(self.local_root / f_rel)):
                 presence = "cloud_locked"
             elif loc and loc.is_dehydrated:
                 presence = "cloud_only"

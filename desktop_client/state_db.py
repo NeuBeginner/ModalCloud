@@ -62,7 +62,8 @@ class VaultProfile:
     trash_on_cloud_delete: bool = True
     trash_on_local_delete: bool = True
     clear_saved_password_on_detach: bool = False
-    poll_interval_sec: int = 15
+    auto_cloud_only_new_folders: bool = True
+    poll_interval_sec: int = 0
     status: str = "detached"  # 'connected' | 'detached'
     saved_password_dpapi: str = ""
     last_connected_at: int = 0
@@ -163,6 +164,20 @@ class ProfileStore:
             db_path = self.db_path_for(profile_id)
             if db_path.exists():
                 db_path.unlink(missing_ok=True)
+
+    def get_window_state(self) -> dict:
+        with self._lock:
+            cfg = self.load_config()
+            raw = cfg.get("window_state")
+            return dict(raw) if isinstance(raw, dict) else {}
+
+    def save_window_state(self, window_state: dict) -> None:
+        if not isinstance(window_state, dict):
+            return
+        with self._lock:
+            cfg = self.load_config()
+            cfg["window_state"] = dict(window_state)
+            self.save_config(cfg)
 
 
 @dataclass(slots=True)
@@ -448,7 +463,7 @@ class SyncStateDB:
                 norm.rsplit("/", 1)[0] if "/" in norm else ""
             ) if norm else "both"
 
-            if (norm == "" and policy == "both") or (norm != "" and policy == parent_policy):
+            if (norm == "" and policy == "both") or (norm != "" and not is_dir and policy == parent_policy):
                 self._conn.execute("DELETE FROM policies WHERE rel_path = ?", (norm,))
             else:
                 self._conn.execute(
@@ -701,6 +716,22 @@ def resolve_effective_policy(rel_path: str, policies: dict[str, str] | dict[str,
             val = policies[cand]
             return val[0] if isinstance(val, tuple) else val
     return "both"
+
+
+def has_explicit_non_root_policy(
+    rel_path: str,
+    policies: dict[str, str] | dict[str, tuple[str, bool]],
+) -> bool:
+    """Возвращает True, если для пути или его не-корневого предка явно задано правило."""
+    norm = normalize_rel_path(rel_path)
+    if not norm:
+        return False
+    parts = norm.split("/")
+    for idx in range(len(parts), 0, -1):
+        cand = "/".join(parts[:idx])
+        if cand in policies:
+            return True
+    return False
 
 
 def has_child_policy(dir_rel_path: str, policies: dict[str, tuple[str, bool]], target_policies: set[str]) -> bool:

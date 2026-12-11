@@ -19,6 +19,7 @@ import mimetypes
 import os
 import re
 import secrets
+import struct
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
@@ -28,7 +29,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 MAGIC = "MODALCLOUD"
 VERSION = 2
-SUPPORTED_VERSIONS = (1, 2)
+SUPPORTED_VERSIONS = (1, 2, 3)
 CIPHER = "AES-256-GCM"
 KDF = "PBKDF2-SHA-256"
 ITERATIONS = 600_000
@@ -84,21 +85,37 @@ def normalize_rel_path(rel_path: str) -> str:
     return "/".join(parts)
 
 
+def _truncate_utf8_bytes(text: str, max_bytes: int) -> str:
+    """Обрезает строку так, чтобы её UTF-8 представление не превышало max_bytes байт."""
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+    return encoded[:max_bytes].decode("utf-8", errors="ignore")
+
+
 def sanitize_cloud_segment(name: str) -> str:
-    """Повторяет правила sanitize_filename из modal_app.py."""
+    """Повторяет правила sanitize_filename из modal_app.py (до 200 байт UTF-8)."""
     base = str(name or "").replace("\\", "/").split("/")[-1]
     clean = "".join(c for c in base if c.isalnum() or c in "._- ")
     clean = clean.strip(". ")
-    return clean[:200]
+    suffix = ".modalcloud"
+    if clean.lower().endswith(suffix) and len(clean) > len(suffix):
+        stem = clean[: -len(suffix)].rstrip(". ")
+        stem = _truncate_utf8_bytes(stem, 200 - len(suffix)).rstrip(". ") or "vault_file"
+        return f"{stem}{clean[-len(suffix):]}"
+    return _truncate_utf8_bytes(clean, 200).rstrip(". ")
 
 
 def container_name_for(filename: str) -> str:
-    """Формирует имя зашифрованного контейнера на сервере (.modalcloud)."""
+    """Формирует имя зашифрованного контейнера на сервере (.modalcloud, до 200 байт UTF-8)."""
     clean = sanitize_cloud_segment(filename) or "vault_file"
     suffix = ".modalcloud"
-    max_stem = 200 - len(suffix)
-    if len(clean) > max_stem:
-        clean = clean[:max_stem]
+    max_stem_bytes = 200 - len(suffix.encode("utf-8"))
+    if clean.lower().endswith(suffix) and len(clean) > len(suffix):
+        stem = clean[: -len(suffix)].rstrip(". ")
+        stem = _truncate_utf8_bytes(stem, max_stem_bytes).rstrip(". ") or "vault_file"
+        return f"{stem}{suffix}"
+    clean = _truncate_utf8_bytes(clean, max_stem_bytes).rstrip(". ") or "vault_file"
     return f"{clean}{suffix}"
 
 
@@ -187,7 +204,7 @@ def _split_container(raw_container: bytes) -> tuple[dict[str, Any], Optional[byt
             header = json.loads(raw_container[:nl].decode("utf-8"))
         except Exception:
             header = None
-        if isinstance(header, dict) and header.get("version") == 2:
+        if isinstance(header, dict) and header.get("version") in (2, 3):
             return header, raw_container[nl + 1 :]
 
     try:
@@ -227,9 +244,9 @@ def decrypt_container(raw_container: bytes, password: str) -> DecryptedContainer
     except Exception as exc:
         raise ValueError("Контейнер содержит повреждённые base64-поля.") from exc
 
-    if version == 2:
-        if raw_ciphertext is None or len(raw_ciphertext) < 16:
-            raise ValueError("Контейнер v2 не содержит корректный бинарный шифротекст.")
+    if version in (2, 3):
+        if raw_ciphertext is None or len(raw_ciphertext) < (20 if version == 3 else 16):
+            raise ValueError(f"Контейнер v{version} не содержит корректный бинарный шифротекст.")
         ciphertext = raw_ciphertext
     else:
         try:
@@ -243,8 +260,36 @@ def decrypt_container(raw_container: bytes, password: str) -> DecryptedContainer
         raise ValueError(f"Некорректная длина IV: {len(iv)} байт.")
 
     key = derive_encryption_key(password, salt, iterations)
+    aesgcm = AESGCM(key)
     try:
-        plaintext = AESGCM(key).decrypt(iv, ciphertext, None)
+        if version == 3:
+            plain_parts: list[bytes] = []
+            offset = 0
+            total_len = len(ciphertext)
+            chunk_idx = 0
+            saw_last = False
+            while offset < total_len:
+                if total_len - offset < 4:
+                    raise ValueError("Повреждённый заголовок сегмента в контейнере v3.")
+                (ct_len,) = struct.unpack_from(">I", ciphertext, offset)
+                offset += 4
+                if ct_len < 16 or offset + ct_len > total_len:
+                    raise ValueError("Повреждённый размер сегмента в контейнере v3.")
+                seg_ct = ciphertext[offset : offset + ct_len]
+                offset += ct_len
+                is_last = offset == total_len
+                tail = (int.from_bytes(iv[4:12], "big") ^ chunk_idx) & 0xFFFFFFFFFFFFFFFF
+                seg_iv = iv[:4] + tail.to_bytes(8, "big")
+                aad = struct.pack(">QB", chunk_idx, 1 if is_last else 0)
+                plain_parts.append(aesgcm.decrypt(seg_iv, seg_ct, aad))
+                if is_last:
+                    saw_last = True
+                chunk_idx += 1
+            if not saw_last:
+                raise ValueError("Контейнер v3 оборван до завершающего сегмента.")
+            plaintext = b"".join(plain_parts)
+        else:
+            plaintext = aesgcm.decrypt(iv, ciphertext, None)
     except InvalidTag as exc:
         raise ValueError("Не удалось расшифровать контейнер: неверный пароль или повреждённые данные.") from exc
 

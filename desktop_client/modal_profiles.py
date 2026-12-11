@@ -108,15 +108,22 @@ def _modal_cli_cmd() -> list[str]:
         return [found]
 
     exe_dir = Path(sys.executable).resolve().parent
-    for cand in (exe_dir / "modal.exe", exe_dir / "Scripts" / "modal.exe"):
+    prefix_dir = Path(sys.prefix).resolve()
+    for cand in (
+        exe_dir / "modal.exe",
+        exe_dir / "Scripts" / "modal.exe",
+        prefix_dir / "modal.exe",
+        prefix_dir / "Scripts" / "modal.exe",
+    ):
         if cand.is_file():
             return [str(cand)]
 
     py_exe = Path(sys.executable)
-    if py_exe.name.lower() == "pythonw.exe":
-        py_console = py_exe.with_name("python.exe")
-        if py_console.is_file():
-            py_exe = py_console
+    if py_exe.name.lower() != "python.exe":
+        for cand_py in (py_exe.with_name("python.exe"), prefix_dir / "python.exe"):
+            if cand_py.is_file():
+                py_exe = cand_py
+                break
     return [str(py_exe), "-m", "modal"]
 
 
@@ -233,3 +240,77 @@ def fetch_setup_code_from_volume(
             return code or None
         except Exception:
             return None
+
+
+_KV_RE = re.compile(r'^\s*([a-zA-Z0-9_]+)\s*=\s*"([^"]*)"\s*$')
+
+
+def get_modal_profile_credentials(
+    profile_name: str,
+    toml_path: Optional[Path] = None,
+) -> Optional[tuple[str, str]]:
+    """Читает (token_id, token_secret) для указанного профиля из ~/.modal.toml."""
+    prof = (profile_name or "").strip()
+    if not prof:
+        return None
+    path = Path(toml_path) if toml_path is not None else default_modal_toml_path()
+    if not path.is_file():
+        return None
+    try:
+        text = path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return None
+
+    in_target = False
+    token_id = ""
+    token_secret = ""
+    for line in text.splitlines():
+        m = _SECTION_RE.match(line)
+        if m:
+            name = m.group(1).strip().strip('"').strip("'")
+            if in_target and token_id and token_secret:
+                return token_id, token_secret
+            in_target = name.lower() == prof.lower()
+            token_id = ""
+            token_secret = ""
+            continue
+        if not in_target:
+            continue
+        kv = _KV_RE.match(line)
+        if not kv:
+            continue
+        k, v = kv.group(1), kv.group(2)
+        if k == "token_id":
+            token_id = v.strip()
+        elif k == "token_secret":
+            token_secret = v.strip()
+
+    if in_target and token_id and token_secret:
+        return token_id, token_secret
+    return None
+
+
+def resolve_modal_web_url(
+    profile_name: str,
+    app_name: str = "modalcloud",
+    function_name: str = "web",
+    toml_path: Optional[Path] = None,
+) -> str:
+    """Определяет URL веб-приложения для указанного профиля Modal."""
+    prof = (profile_name or "").strip()
+    if not prof:
+        return ""
+    creds = get_modal_profile_credentials(prof, toml_path=toml_path)
+    if creds is not None:
+        tid, tsec = creds
+        try:
+            import modal
+
+            client = modal.Client.from_credentials(tid, tsec)
+            fn = modal.Function.from_name(app_name, function_name, client=client).hydrate()
+            url = fn.get_web_url()
+            if url:
+                return str(url).rstrip("/")
+        except Exception:
+            pass
+    return f"https://{prof}--{app_name}-{function_name}.modal.run"

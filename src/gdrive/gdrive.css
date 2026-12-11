@@ -1,0 +1,272 @@
+/* ===== ModalCloud: прямой перенос Google Drive <-> Modal ===== */
+
+.mc-modal-gdrive {
+  max-width: 720px;
+  max-height: 90vh;
+}
+
+.mc-gd-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 12px;
+  border-radius: var(--mc-radius);
+  background: rgba(82, 139, 255, 0.1);
+  border: 1px solid rgba(82, 139, 255, 0.28);
+  color: #cfe0ff;
+  font-size: 12.5px;
+}
+
+.mc-gd-tabs {
+  display: flex;
+  gap: 6px;
+  border-bottom: 1px solid var(--mc-line);
+  padding-bottom: 8px;
+  flex-wrap: wrap;
+}
+
+.mc-gd-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 11px;
+  border-radius: var(--mc-radius);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--mc-muted);
+  cursor: pointer;
+  font-size: 12.5px;
+  transition: background 0.14s, color 0.14s, border-color 0.14s;
+}
+
+.mc-gd-tab:hover {
+  background: var(--mc-panel-2);
+  color: var(--mc-text);
+}
+
+.mc-gd-tab.active {
+  background: rgba(82, 139, 255, 0.15);
+  border-color: rgba(82, 139, 255, 0.35);
+  color: #fff;
+}
+
+.mc-gd-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border-radius: var(--mc-radius);
+  background: var(--mc-panel-2);
+  border: 1px solid var(--mc-line);
+}
+
+.mc-gd-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.mc-gd-row > .mc-input {
+  flex: 1;
+  min-width: 200px;
+}
+
+.mc-gd-guide {
+  font-size: 12px;
+  color: var(--mc-muted);
+  line-height: 1.5;
+  padding: 9px 11px;
+  border-radius: var(--mc-radius);
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px dashed var(--mc-line-strong);
+}
+
+.mc-gd-guide ol {
+  margin: 6px 0 0 18px;
+  padding: 0;
+}
+
+.mc-gd-guide code {
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(0, 0, 0, 0.35);
+  color: #dbeafe;
+  font-size: 11.5px;
+  user-select: all;
+}
+
+.mc-gd-browser-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.mc-gd-crumbs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+  font-size: 12.5px;
+}
+
+.mc-gd-crumb {
+  border: none;
+  background: transparent;
+  color: var(--mc-muted);
+  cursor: pointer;
+  padding: 3px 6px;
+  border-radius: 5px;
+}
+
+.mc-gd-crumb:hover,
+.mc-gd-crumb.active {
+  background: rgba(255, 255, 255, 0.07);
+  color: var(--mc-text);
+}
+
+.mc-gd-list {
+  max-height: 230px;
+  overflow-y: auto;
+  border: 1px solid var(--mc-line);
+  border-radius: var(--mc-radius);
+  background: rgba(0, 0, 0, 0.16);
+}
+
+.mc-gd-item {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--mc-line);
+  font-size: 13px;
+}
+
+.mc-gd-item:last-child {
+  border-bottom: none;
+}
+
+.mc-gd-item.clickable {
+  cursor: pointer;
+}
+
+.mc-gd-item.clickable:hover {
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.mc-gd-item-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mc-gd-item-meta {
+  font-size: 11.5px;
+  color: var(--mc-muted);
+  white-space: nowrap;
+}
+
+.mc-gd-textarea {
+  width: 100%;
+  min-height: 86px;
+  resize: vertical;
+  padding: 9px 11px;
+  border-radius: var(--mc-radius);
+  border: 1px solid var(--mc-line-strong);
+  background: rgba(0, 0, 0, 0.25);
+  color: var(--mc-text);
+  font: inherit;
+  font-size: 13px;
+  outline: none;
+}
+
+.mc-gd-textarea:focus {
+  border-color: var(--mc-accent);
+}
+
+.mc-gd-jobs {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  border-top: 1px solid var(--mc-line);
+  padding-top: 10px;
+}
+
+.mc-gd-jobs-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  color: var(--mc-muted);
+}
+
+.mc-gd-job {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 8px 10px;
+  border-radius: var(--mc-radius);
+  background: var(--mc-panel-2);
+  border: 1px solid var(--mc-line);
+  font-size: 12.5px;
+}
+
+.mc-gd-job-top {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.mc-gd-job-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+}
+
+.mc-gd-job-status {
+  font-size: 11.5px;
+  color: var(--mc-muted);
+  white-space: nowrap;
+}
+
+.mc-gd-progress {
+  height: 5px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+}
+
+.mc-gd-progress > span {
+  display: block;
+  height: 100%;
+  background: var(--mc-accent);
+  transition: width 0.2s ease;
+}
+
+.mc-gd-progress.done > span {
+  background: #34d399;
+}
+
+.mc-gd-progress.error > span {
+  background: var(--mc-red);
+}
+
+.mc-gd-link {
+  color: #7fb0ff;
+  text-decoration: none;
+  font-size: 12px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.mc-gd-link:hover {
+  text-decoration: underline;
+}

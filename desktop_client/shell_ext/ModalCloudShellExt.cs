@@ -51,41 +51,48 @@ namespace ModalCloudShellExt
             if (dataObj == null)
                 return E_FAIL;
 
-            FORMATETC fmt = new FORMATETC
-            {
-                cfFormat = unchecked((short)CF_HDROP),
-                ptd = IntPtr.Zero,
-                dwAspect = DVASPECT.DVASPECT_CONTENT,
-                lindex = -1,
-                tymed = TYMED.TYMED_HGLOBAL
-            };
-
-            STGMEDIUM medium;
             try
             {
-                dataObj.GetData(ref fmt, out medium);
-            }
-            catch
-            {
-                return E_FAIL;
-            }
-
-            try
-            {
-                uint count = DragQueryFileW(medium.unionmember, 0xFFFFFFFF, null, 0);
-                if (count == 1)
+                FORMATETC fmt = new FORMATETC
                 {
-                    var sb = new StringBuilder(1024);
-                    if (DragQueryFileW(medium.unionmember, 0, sb, (uint)sb.Capacity) > 0)
-                        _selectedPath = sb.ToString();
+                    cfFormat = unchecked((short)CF_HDROP),
+                    ptd = IntPtr.Zero,
+                    dwAspect = DVASPECT.DVASPECT_CONTENT,
+                    lindex = -1,
+                    tymed = TYMED.TYMED_HGLOBAL
+                };
+
+                STGMEDIUM medium;
+                try
+                {
+                    dataObj.GetData(ref fmt, out medium);
                 }
+                catch
+                {
+                    return E_FAIL;
+                }
+
+                try
+                {
+                    uint count = DragQueryFileW(medium.unionmember, 0xFFFFFFFF, null, 0);
+                    if (count == 1)
+                    {
+                        var sb = new StringBuilder(4096);
+                        if (DragQueryFileW(medium.unionmember, 0, sb, (uint)sb.Capacity) > 0)
+                            _selectedPath = sb.ToString();
+                    }
+                }
+                finally
+                {
+                    ReleaseStgMedium(ref medium);
+                }
+
+                return S_OK;
             }
             finally
             {
-                ReleaseStgMedium(ref medium);
+                try { Marshal.ReleaseComObject(dataObj); } catch { }
             }
-
-            return S_OK;
         }
 
         public int QueryContextMenu(IntPtr hMenu, uint indexMenu, uint idCmdFirst, uint idCmdLast, uint uFlags)
@@ -105,10 +112,18 @@ namespace ModalCloudShellExt
             if (subMenu == IntPtr.Zero)
                 return MakeResult(0);
 
-            InsertPolicyItem(subMenu, 0, idCmdFirst + 0, "Хранить в обоих местах (ПК + Облако)", currentPolicy == "both");
-            InsertPolicyItem(subMenu, 1, idCmdFirst + 1, "Только в облаке (освободить место на ПК)", currentPolicy == "cloud_only");
-            InsertPolicyItem(subMenu, 2, idCmdFirst + 2, "Оставить только на компе (убрать с Modal)", currentPolicy == "local_only");
-            InsertPolicyItem(subMenu, 3, idCmdFirst + 3, "В облаке под паролем (только на Modal)", currentPolicy == "cloud_locked");
+            uint pos = 0;
+            uint maxCmdOffset = 4;
+            string resolvedSelected = ResolveMappedDrivePath(_selectedPath);
+            if (currentPolicy == "cloud_locked" && !Directory.Exists(resolvedSelected))
+            {
+                InsertPlainItem(subMenu, pos++, idCmdFirst + 4, "Открыть / расшифровать (по паролю)...");
+                maxCmdOffset = 5;
+            }
+            InsertPolicyItem(subMenu, pos++, idCmdFirst + 0, "Хранить в обоих местах (ПК + Облако)", currentPolicy == "both");
+            InsertPolicyItem(subMenu, pos++, idCmdFirst + 1, "Только в облаке (освободить место на ПК)", currentPolicy == "cloud_only");
+            InsertPolicyItem(subMenu, pos++, idCmdFirst + 2, "Оставить только на компе (убрать с Modal)", currentPolicy == "local_only");
+            InsertPolicyItem(subMenu, pos++, idCmdFirst + 3, "В облаке под паролем (только на Modal)", currentPolicy == "cloud_locked");
 
             MENUITEMINFOW rootItem = new MENUITEMINFOW();
             rootItem.cbSize = (uint)Marshal.SizeOf(typeof(MENUITEMINFOW));
@@ -118,7 +133,7 @@ namespace ModalCloudShellExt
             rootItem.dwTypeData = "ModalCloud Drive";
 
             InsertMenuItemW(hMenu, indexMenu, true, ref rootItem);
-            return MakeResult(4);
+            return MakeResult((int)maxCmdOffset);
         }
 
         public int InvokeCommand(IntPtr pici)
@@ -131,6 +146,11 @@ namespace ModalCloudShellExt
                 return E_FAIL;
 
             int cmdIndex = ici.lpVerb.ToInt32() & 0xFFFF;
+            if (cmdIndex == 4)
+            {
+                SendActionIpc(_selectedPath, "open_locked");
+                return S_OK;
+            }
             string policy;
             switch (cmdIndex)
             {
@@ -151,6 +171,17 @@ namespace ModalCloudShellExt
         public int GetCommandString(UIntPtr idCmd, uint uType, IntPtr pReserved, IntPtr pszName, uint cchMax)
         {
             return E_NOTIMPL;
+        }
+
+        private static void InsertPlainItem(IntPtr hMenu, uint pos, uint cmdId, string text)
+        {
+            MENUITEMINFOW item = new MENUITEMINFOW();
+            item.cbSize = (uint)Marshal.SizeOf(typeof(MENUITEMINFOW));
+            item.fMask = MIIM_ID | MIIM_STRING | MIIM_FTYPE;
+            item.fType = MFT_STRING;
+            item.wID = cmdId;
+            item.dwTypeData = text;
+            InsertMenuItemW(hMenu, pos, true, ref item);
         }
 
         private static void InsertPolicyItem(IntPtr hMenu, uint pos, uint cmdId, string text, bool isChecked)
@@ -242,26 +273,87 @@ namespace ModalCloudShellExt
             }
         }
 
+        private static string ResolveMappedDrivePath(string path)
+        {
+            if (string.IsNullOrEmpty(path) || path.Length < 2 || path[1] != ':')
+                return path;
+            try
+            {
+                string drive = path.Substring(0, 2).ToUpperInvariant();
+                var sb = new StringBuilder(4096);
+                uint len = QueryDosDeviceW(drive, sb, (uint)sb.Capacity);
+                if (len > 0)
+                {
+                    string target = sb.ToString();
+                    if (target.StartsWith(@"\??\", StringComparison.Ordinal))
+                    {
+                        string realBase = target.Substring(4).TrimEnd('\\');
+                        string tail = path.Length > 2 ? path.Substring(2).TrimStart('\\', '/') : "";
+                        return string.IsNullOrEmpty(tail) ? realBase : (realBase + "\\" + tail.Replace('/', '\\'));
+                    }
+                }
+            }
+            catch
+            {
+            }
+            return path;
+        }
+
+        private static string UnescapeJsonString(string raw)
+        {
+            if (string.IsNullOrEmpty(raw))
+                return raw;
+            try
+            {
+                return Regex.Unescape(raw);
+            }
+            catch
+            {
+                return raw.Replace("\\\\", "\\");
+            }
+        }
+
+        private static bool TryParseIpcPolicy(string resp, out bool inVault, out string policy)
+        {
+            inVault = false;
+            policy = "both";
+            if (string.IsNullOrEmpty(resp))
+                return false;
+            if (Regex.IsMatch(resp, "\"in_vault\"\\s*:\\s*true"))
+            {
+                inVault = true;
+                var m = Regex.Match(resp, "\"policy\"\\s*:\\s*\"([^\"]+)\"");
+                if (m.Success)
+                    policy = m.Groups[1].Value;
+                return true;
+            }
+            if (Regex.IsMatch(resp, "\"in_vault\"\\s*:\\s*false"))
+            {
+                inVault = false;
+                return true;
+            }
+            return false;
+        }
+
         private static string QueryCurrentPolicy(string path, out bool inVault)
         {
             inVault = false;
+            string resolvedPath = ResolveMappedDrivePath(path);
             string req = "{\"action\":\"get_policy\",\"path\":\"" + EscapeJson(path) + "\"}";
-            string resp = SendIpcJson(req, 250);
-            if (!string.IsNullOrEmpty(resp))
+            string resp = SendIpcJson(req, 400);
+            string policy;
+            if (TryParseIpcPolicy(resp, out inVault, out policy))
             {
-                if (Regex.IsMatch(resp, "\"in_vault\"\\s*:\\s*true"))
-                {
-                    inVault = true;
-                    var m = Regex.Match(resp, "\"policy\"\\s*:\\s*\"([^\"]+)\"");
-                    if (m.Success)
-                        return m.Groups[1].Value;
-                    return "both";
-                }
-                if (Regex.IsMatch(resp, "\"in_vault\"\\s*:\\s*false"))
-                {
-                    inVault = false;
-                    return "both";
-                }
+                if (inVault)
+                    return policy;
+            }
+
+            if (!string.Equals(resolvedPath, path, StringComparison.OrdinalIgnoreCase))
+            {
+                string req2 = "{\"action\":\"get_policy\",\"path\":\"" + EscapeJson(resolvedPath) + "\"}";
+                string resp2 = SendIpcJson(req2, 400);
+                if (TryParseIpcPolicy(resp2, out inVault, out policy) && inVault)
+                    return policy;
             }
 
             // Fallback если приложение не запущено: проверяем профили и атрибут файла.
@@ -272,11 +364,16 @@ namespace ModalCloudShellExt
                 {
                     string json = File.ReadAllText(profPath, Encoding.UTF8);
                     string normPath = path.Replace('/', '\\').TrimEnd('\\');
+                    string normResolved = resolvedPath.Replace('/', '\\').TrimEnd('\\');
                     foreach (Match m in Regex.Matches(json, "\"local_dir\"\\s*:\\s*\"([^\"]+)\""))
                     {
-                        string ld = m.Groups[1].Value.Replace("\\\\", "\\").TrimEnd('\\');
+                        string ld = UnescapeJsonString(m.Groups[1].Value).Replace('/', '\\').TrimEnd('\\');
+                        if (string.IsNullOrEmpty(ld))
+                            continue;
                         if (normPath.StartsWith(ld + "\\", StringComparison.OrdinalIgnoreCase) ||
-                            string.Equals(normPath, ld, StringComparison.OrdinalIgnoreCase))
+                            string.Equals(normPath, ld, StringComparison.OrdinalIgnoreCase) ||
+                            normResolved.StartsWith(ld + "\\", StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(normResolved, ld, StringComparison.OrdinalIgnoreCase))
                         {
                             inVault = true;
                             break;
@@ -286,8 +383,13 @@ namespace ModalCloudShellExt
                     {
                         foreach (Match m in Regex.Matches(json, "\"drive_letter\"\\s*:\\s*\"([^\"]+)\""))
                         {
-                            string dl = m.Groups[1].Value.TrimEnd('\\');
-                            if (!string.IsNullOrEmpty(dl) && normPath.StartsWith(dl + "\\", StringComparison.OrdinalIgnoreCase))
+                            string dl = UnescapeJsonString(m.Groups[1].Value).Trim().TrimEnd('\\');
+                            if (string.IsNullOrEmpty(dl) || string.Equals(dl, "AUTO", StringComparison.OrdinalIgnoreCase))
+                                continue;
+                            if (dl.Length == 1)
+                                dl += ":";
+                            if (normPath.StartsWith(dl + "\\", StringComparison.OrdinalIgnoreCase) ||
+                                string.Equals(normPath, dl, StringComparison.OrdinalIgnoreCase))
                             {
                                 inVault = true;
                                 break;
@@ -295,9 +397,10 @@ namespace ModalCloudShellExt
                         }
                     }
                 }
-                if (inVault && File.Exists(path))
+                string checkPath = File.Exists(resolvedPath) ? resolvedPath : path;
+                if (inVault && File.Exists(checkPath))
                 {
-                    FileAttributes attrs = File.GetAttributes(path);
+                    FileAttributes attrs = File.GetAttributes(checkPath);
                     if (((int)attrs & 0x00400000) != 0 || ((int)attrs & 0x00001000) != 0)
                         return "cloud_only";
                 }
@@ -306,6 +409,13 @@ namespace ModalCloudShellExt
             {
             }
             return "both";
+        }
+
+        private static bool SendActionIpc(string path, string action)
+        {
+            string req = "{\"action\":\"" + action + "\",\"path\":\"" + EscapeJson(path) + "\"}";
+            string resp = SendIpcJson(req, 800);
+            return !string.IsNullOrEmpty(resp) && Regex.IsMatch(resp, "\"ok\"\\s*:\\s*true");
         }
 
         private static bool SendSetPolicyIpc(string path, string policy)
@@ -341,6 +451,9 @@ namespace ModalCloudShellExt
             {
             }
         }
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern uint QueryDosDeviceW(string lpDeviceName, StringBuilder lpTargetPath, uint ucchMax);
 
         [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
         private static extern uint DragQueryFileW(IntPtr hDrop, uint iFile, StringBuilder lpszFile, uint cch);

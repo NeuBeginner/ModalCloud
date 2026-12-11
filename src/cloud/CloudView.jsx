@@ -5,12 +5,13 @@ import {
   ChevronRight, ChevronDown, Home, Clock, HardDrive, X, FolderInput, Link2,
   Info, LayoutList, LayoutGrid, MoreVertical, Pencil, Share2, Copy, AlertCircle,
   Loader, Cloud, Eye, Check, ArrowUp, ArrowDown, FolderOpen, LoaderCircle,
-  FileLock2, LockKeyhole, KeyRound
+  FileLock2, LockKeyhole, KeyRound, Square
 } from 'lucide-react';
 import { authFetch, authHeaderValue, getKeyId } from '../auth.js';
 import { encryptFile, decryptFile, reencryptContainer } from '../crypto.js';
 import { uploadToModalApi } from '../upload.js';
 import SyncPanel from '../sync/SyncPanel.jsx';
+import GDrivePanel from '../gdrive/GDrivePanel.jsx';
 import './cloud.css';
 
 const CHUNK_SIZE = 32 * 1024 * 1024;
@@ -173,6 +174,7 @@ export default function CloudView({
   const [error, setError] = useState('');
   const [toasts, setToasts] = useState([]);
   const [uploads, setUploads] = useState([]);
+  const activeUploadBatchesRef = useRef(new Set());
   const [contextMenu, setContextMenu] = useState(null);
   const [preview, setPreview] = useState(null);
   const [renaming, setRenaming] = useState(null);
@@ -186,6 +188,7 @@ export default function CloudView({
   const [draggingOver, setDraggingOver] = useState(false);
   const [dropTargetFolder, setDropTargetFolder] = useState(null);
   const [syncOpen, setSyncOpen] = useState(false);
+  const [gdriveState, setGdriveState] = useState({ open: false, tab: 'drive', exportItem: null });
   const [lockedUploadOpen, setLockedUploadOpen] = useState(false);
   const [lockedUploadPw, setLockedUploadPw] = useState('');
   const [lockedUploadPw2, setLockedUploadPw2] = useState('');
@@ -492,42 +495,141 @@ export default function CloudView({
     setTimeout(() => URL.revokeObjectURL(url), 4000);
   }, []);
 
-  const downloadItem = useCallback(async (item) => {
+  const fetchBlobWithProgress = useCallback(async (url, transferId, signal) => {
+    const response = await authFetch(url, { signal });
+    if (!response.ok) return { response, blob: null };
+    const total = Number(response.headers.get('content-length') || 0);
+    if (!response.body || typeof response.body.getReader !== 'function') {
+      const blob = await response.blob();
+      return { response, blob };
+    }
+    const reader = response.body.getReader();
+    const chunks = [];
+    let loaded = 0;
     try {
-      const response = await authFetch(`/api/download/${encodeURIComponent(item.path)}`);
-      if (!response.ok) throw new Error('Не удалось получить файл из хранилища.');
-      saveBlob(await response.blob(), item.name);
+      while (true) {
+        if (signal.aborted) {
+          try { await reader.cancel(); } catch (_) { /* ignore */ }
+          throw Object.assign(new Error('Скачивание остановлено.'), { name: 'AbortError' });
+        }
+        // eslint-disable-next-line no-await-in-loop
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          chunks.push(value);
+          loaded += value.byteLength;
+          const pct = total > 0 ? Math.min(99, Math.round((loaded / total) * 100)) : 50;
+          setUploads((prev) => prev.map((t) => (t.id === transferId ? { ...t, progress: pct } : t)));
+        }
+      }
     } catch (err) {
+      try { await reader.cancel(); } catch (_) { /* ignore */ }
+      throw err;
+    }
+    const contentType = response.headers.get('content-type') || 'application/octet-stream';
+    return { response, blob: new Blob(chunks, { type: contentType }) };
+  }, []);
+
+  const startDownloadTransfer = useCallback((name) => {
+    const id = `dl_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const controller = new AbortController();
+    const abortFn = () => {
+      try { controller.abort(); } catch (_) { /* ignore */ }
+    };
+    setUploads((prev) => [
+      ...prev,
+      { id, direction: 'download', name, progress: 0, status: 'loading', abortFn }
+    ]);
+    return { id, controller };
+  }, []);
+
+  const finishDownloadTransfer = useCallback((id, status) => {
+    setUploads((prev) => prev.map((t) => (
+      t.id === id ? { ...t, status, progress: status === 'done' ? 100 : t.progress } : t
+    )));
+    if (status === 'done') {
+      setTimeout(() => setUploads((prev) => prev.filter((t) => t.id !== id)), 3500);
+    }
+  }, []);
+
+  const downloadItem = useCallback(async (item) => {
+    const { id, controller } = startDownloadTransfer(item.name);
+    try {
+      const { response, blob } = await fetchBlobWithProgress(
+        `/api/download/${encodeURIComponent(item.path)}`,
+        id,
+        controller.signal
+      );
+      if (!response.ok || !blob) throw new Error('Не удалось получить файл из хранилища.');
+      saveBlob(blob, item.name);
+      finishDownloadTransfer(id, 'done');
+    } catch (err) {
+      if (err && err.name === 'AbortError') {
+        setUploads((prev) => prev.filter((t) => t.id !== id));
+        pushToast('info', `Скачивание «${item.name}» остановлено.`);
+        return;
+      }
+      finishDownloadTransfer(id, 'error');
       pushToast('error', err.message || 'Не удалось скачать файл.');
     }
-  }, [pushToast, saveBlob]);
+  }, [fetchBlobWithProgress, finishDownloadTransfer, pushToast, saveBlob, startDownloadTransfer]);
 
   const downloadBundle = useCallback(async (paths) => {
     if (!paths.length) return;
+    const { id, controller } = startDownloadTransfer('modalcloud.zip');
     try {
-      const response = await authFetch(`/api/bundle?paths=${encodeURIComponent(paths.join(','))}`);
-      if (!response.ok) throw new Error('Не удалось собрать архив.');
-      saveBlob(await response.blob(), 'modalcloud.zip');
+      const { response, blob } = await fetchBlobWithProgress(
+        `/api/bundle?paths=${encodeURIComponent(paths.join(','))}`,
+        id,
+        controller.signal
+      );
+      if (!response.ok || !blob) throw new Error('Не удалось собрать архив.');
+      saveBlob(blob, 'modalcloud.zip');
+      finishDownloadTransfer(id, 'done');
     } catch (err) {
+      if (err && err.name === 'AbortError') {
+        setUploads((prev) => prev.filter((t) => t.id !== id));
+        pushToast('info', 'Скачивание архива остановлено.');
+        return;
+      }
+      finishDownloadTransfer(id, 'error');
       pushToast('error', err.message || 'Не удалось скачать архив.');
     }
-  }, [pushToast, saveBlob]);
+  }, [fetchBlobWithProgress, finishDownloadTransfer, pushToast, saveBlob, startDownloadTransfer]);
 
   // Расшифровка контейнера мастер-паролем и сохранение открытого файла.
   const decryptAndDownload = useCallback(async (item, password) => {
+    const { id, controller } = startDownloadTransfer(item.name);
     try {
-      const response = await authFetch(`/api/download/${encodeURIComponent(item.path)}`);
-      if (!response.ok) throw new Error('Не удалось получить контейнер из хранилища.');
-      const blob = await response.blob();
+      const { response, blob } = await fetchBlobWithProgress(
+        `/api/download/${encodeURIComponent(item.path)}`,
+        id,
+        controller.signal
+      );
+      if (!response.ok || !blob) throw new Error('Не удалось получить контейнер из хранилища.');
+      if (controller.signal.aborted) {
+        throw Object.assign(new Error('Скачивание остановлено.'), { name: 'AbortError' });
+      }
+      setUploads((prev) => prev.map((t) => (t.id === id ? { ...t, status: 'decrypting', progress: 99 } : t)));
       const container = new File([blob], item.name, { type: 'application/json' });
       const decrypted = await decryptFile(container, password);
+      if (controller.signal.aborted) {
+        throw Object.assign(new Error('Скачивание остановлено.'), { name: 'AbortError' });
+      }
       saveBlob(decrypted.blob, decrypted.name);
+      finishDownloadTransfer(id, 'done');
       setDecryptTarget(null);
       pushToast('success', `Файл «${decrypted.name}» расшифрован и сохранён.`);
     } catch (err) {
+      if (err && err.name === 'AbortError') {
+        setUploads((prev) => prev.filter((t) => t.id !== id));
+        pushToast('info', `Скачивание «${item.name}» остановлено.`);
+        return;
+      }
+      finishDownloadTransfer(id, 'error');
       pushToast('error', err instanceof Error ? err.message : 'Не удалось расшифровать файл.');
     }
-  }, [pushToast, saveBlob]);
+  }, [fetchBlobWithProgress, finishDownloadTransfer, pushToast, saveBlob, startDownloadTransfer]);
 
   const restoreFromTrash = useCallback(async (id) => {
     try {
@@ -691,13 +793,44 @@ export default function CloudView({
   const uploadOne = useCallback((entry, folder, options = {}) => {
     const id = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     const xhrRef = { current: null };
-    const record = { id, name: entry.file.name, size: entry.file.size, progress: 0, status: 'loading', xhrRef };
-
-    setUploads((prev) => [...prev, record]);
+    const abortedRef = { current: false };
+    const chunkedMetaRef = { current: null };
 
     const relPath = entry.relPath && entry.relPath.includes('/')
       ? entry.relPath.slice(0, entry.relPath.lastIndexOf('/'))
       : '';
+
+    const abortFn = () => {
+      abortedRef.current = true;
+      if (xhrRef.current) {
+        try { xhrRef.current.abort(); } catch (_) { /* ignore */ }
+      }
+      const meta = chunkedMetaRef.current;
+      if (meta) {
+        chunkedMetaRef.current = null;
+        const params = new URLSearchParams({
+          file_id: id,
+          filename: meta.vaultName,
+          folder: meta.folder || '',
+        });
+        if (meta.relPath) params.set('rel_path', meta.relPath);
+        authFetch(`/api/upload/abort?${params.toString()}`, { method: 'DELETE' }).catch(() => {});
+      }
+    };
+
+    const record = {
+      id,
+      direction: 'upload',
+      name: entry.file.name,
+      size: entry.file.size,
+      progress: 0,
+      status: 'loading',
+      xhrRef,
+      abortedRef,
+      abortFn
+    };
+
+    setUploads((prev) => [...prev, record]);
 
     const finish = (status, message) => {
       setUploads((prev) => prev.map((item) => (item.id === id ? { ...item, status, progress: status === 'done' ? 100 : item.progress } : item)));
@@ -710,6 +843,10 @@ export default function CloudView({
     };
 
     const sendChunk = (chunk, index, total, payload, vaultName) => new Promise((resolve, reject) => {
+      if (abortedRef.current) {
+        reject(Object.assign(new Error('Загрузка отменена.'), { name: 'AbortError' }));
+        return;
+      }
       const form = new FormData();
       form.append('file', chunk, vaultName);
       form.append('file_id', id);
@@ -723,6 +860,10 @@ export default function CloudView({
       xhrRef.current = xhr;
       xhr.open('POST', '/api/upload/chunk');
       authHeaderValue('POST', '/api/upload/chunk').then((auth) => {
+        if (abortedRef.current) {
+          reject(Object.assign(new Error('Загрузка отменена.'), { name: 'AbortError' }));
+          return;
+        }
         xhr.setRequestHeader('Authorization', auth);
         xhr.upload.onprogress = (event) => {
           if (!event.lengthComputable) return;
@@ -756,6 +897,9 @@ export default function CloudView({
           epoch: scope === 'master' ? getKeyId() : null,
           isFolder: false
         });
+        if (abortedRef.current) {
+          throw Object.assign(new Error('Загрузка отменена.'), { name: 'AbortError' });
+        }
         const vaultName = `${entry.file.name}.modalcloud`;
         setUploads((prev) => prev.map((item) => (item.id === id ? { ...item, status: 'loading', size: payload.size } : item)));
 
@@ -766,10 +910,18 @@ export default function CloudView({
           if (relPath) form.append('rel_path', relPath);
 
           await new Promise((resolve, reject) => {
+            if (abortedRef.current) {
+              reject(Object.assign(new Error('Загрузка отменена.'), { name: 'AbortError' }));
+              return;
+            }
             const xhr = new XMLHttpRequest();
             xhrRef.current = xhr;
             xhr.open('POST', '/api/upload');
             authHeaderValue('POST', '/api/upload').then((auth) => {
+              if (abortedRef.current) {
+                reject(Object.assign(new Error('Загрузка отменена.'), { name: 'AbortError' }));
+                return;
+              }
               xhr.setRequestHeader('Authorization', auth);
               xhr.upload.onprogress = (event) => {
                 if (!event.lengthComputable) return;
@@ -789,13 +941,18 @@ export default function CloudView({
           return;
         }
 
+        chunkedMetaRef.current = { vaultName, folder, relPath };
         const totalChunks = Math.ceil(payload.size / CHUNK_SIZE);
         for (let index = 0; index < totalChunks; index += 1) {
+          if (abortedRef.current) {
+            throw Object.assign(new Error('Загрузка отменена.'), { name: 'AbortError' });
+          }
           const start = index * CHUNK_SIZE;
           const chunk = payload.slice(start, Math.min(start + CHUNK_SIZE, payload.size));
           // eslint-disable-next-line no-await-in-loop
           await sendChunk(chunk, index, totalChunks, payload, vaultName);
         }
+        chunkedMetaRef.current = null;
         finish('done');
       } catch (err) {
         if (err.name === 'AbortError') {
@@ -813,10 +970,14 @@ export default function CloudView({
   const startUploads = useCallback(async (entries, folder, options = {}) => {
     if (!entries.length) return;
     const queue = [...entries];
+    const batchControl = { cancelled: false };
+    activeUploadBatchesRef.current.add(batchControl);
+    let startedCount = 0;
     const workers = [];
     const worker = async () => {
-      while (queue.length) {
+      while (queue.length && !batchControl.cancelled) {
         const entry = queue.shift();
+        startedCount += 1;
         // eslint-disable-next-line no-await-in-loop
         await new Promise((resolve) => {
           uploadOne(entry, folder, options);
@@ -824,16 +985,44 @@ export default function CloudView({
         });
       }
     };
-    for (let i = 0; i < Math.min(MAX_PARALLEL, entries.length); i += 1) workers.push(worker());
-    await Promise.all(workers);
-    pushToast('success', `Загружено файлов: ${entries.length}.`);
+    try {
+      for (let i = 0; i < Math.min(MAX_PARALLEL, entries.length); i += 1) workers.push(worker());
+      await Promise.all(workers);
+      if (batchControl.cancelled) {
+        pushToast('info', 'Загрузка в облако принудительно остановлена.');
+      } else if (startedCount > 0) {
+        pushToast('success', `Загружено файлов: ${startedCount}.`);
+      }
+    } finally {
+      activeUploadBatchesRef.current.delete(batchControl);
+    }
   }, [uploadOne, pushToast]);
 
   const cancelUpload = useCallback((upload) => {
-    if (upload.xhrRef && upload.xhrRef.current) {
+    if (typeof upload.abortFn === 'function') {
+      try { upload.abortFn(); } catch (_) { /* ignore */ }
+    } else if (upload.xhrRef && upload.xhrRef.current) {
       try { upload.xhrRef.current.abort(); } catch (_) { /* ignore */ }
     }
     setUploads((prev) => prev.filter((item) => item.id !== upload.id));
+  }, []);
+
+  const stopAllTransfers = useCallback((clearAll = false) => {
+    activeUploadBatchesRef.current.forEach((batch) => {
+      batch.cancelled = true;
+    });
+    setUploads((prev) => {
+      prev.forEach((item) => {
+        if (item.status === 'loading' || item.status === 'encrypting' || item.status === 'decrypting') {
+          if (typeof item.abortFn === 'function') {
+            try { item.abortFn(); } catch (_) { /* ignore */ }
+          } else if (item.xhrRef && item.xhrRef.current) {
+            try { item.xhrRef.current.abort(); } catch (_) { /* ignore */ }
+          }
+        }
+      });
+      return clearAll ? [] : prev.filter((item) => item.status === 'done' || item.status === 'error');
+    });
   }, []);
 
   const handleFilesSelected = useCallback((fileList) => {
@@ -1451,6 +1640,14 @@ export default function CloudView({
           >
             <FolderInput size={13}/> Синхронизировать папку
           </button>
+          <button
+            type="button"
+            className="mc-btn small"
+            onClick={() => setGdriveState({ open: true, tab: 'drive', exportItem: null })}
+            title="Прямой перенос Google Drive <-> Modal без трафика через ваш ПК"
+          >
+            <Cloud size={13}/> Google Drive
+          </button>
           {onChangeMasterPassword ? (
             <button type="button" className="mc-btn small" onClick={() => { setRekeyMode('change'); setRekeyError(''); setRekeyOpen(true); }} title="Сменить мастер-пароль">
               <KeyRound size={13}/> Сменить пароль
@@ -1554,17 +1751,62 @@ export default function CloudView({
       {uploads.length ? (
         <div className="mc-upload-panel">
           <div className="mc-upload-head">
-            <span>Загрузка файлов</span>
-            <button type="button" className="mc-icon-btn" onClick={() => setUploads([])}><X size={14}/></button>
+            <span>
+              {uploads.some((u) => u.direction === 'download') && uploads.some((u) => u.direction !== 'download')
+                ? 'Передача файлов'
+                : uploads.some((u) => u.direction === 'download')
+                  ? 'Скачивание из облака'
+                  : 'Загрузка в облако'}
+            </span>
+            <div className="mc-upload-head-actions">
+              {uploads.some((u) => u.status === 'loading' || u.status === 'encrypting' || u.status === 'decrypting') ? (
+                <button
+                  type="button"
+                  className="mc-upload-stop-all"
+                  title="Принудительно остановить все активные передачи"
+                  onClick={() => stopAllTransfers(false)}
+                >
+                  <Square size={11}/> Остановить все
+                </button>
+              ) : null}
+              <button
+                type="button"
+                className="mc-icon-btn"
+                title="Остановить и закрыть"
+                onClick={() => stopAllTransfers(true)}
+              >
+                <X size={14}/>
+              </button>
+            </div>
           </div>
           {uploads.map((upload) => (
             <div className="mc-upload-row" key={upload.id}>
-              <div className="mc-upload-name" title={upload.name}>{upload.name}</div>
+              <div className="mc-upload-name" title={upload.name}>
+                <span className="mc-upload-dir" title={upload.direction === 'download' ? 'Из облака' : 'В облако'}>
+                  {upload.direction === 'download' ? <Download size={12}/> : <Upload size={12}/>}
+                </span>
+                <span>{upload.name}</span>
+              </div>
               <div className="mc-upload-bar"><span style={{ width: `${upload.progress}%` }}/></div>
               <div className="mc-upload-status">
-                {upload.status === 'done' ? <Check size={14}/> : upload.status === 'error' ? <AlertCircle size={14}/> : upload.status === 'encrypting' ? 'шифрование…' : `${upload.progress}%`}
+                {upload.status === 'done'
+                  ? <Check size={14}/>
+                  : upload.status === 'error'
+                    ? <AlertCircle size={14}/>
+                    : upload.status === 'encrypting'
+                      ? 'шифр…'
+                      : upload.status === 'decrypting'
+                        ? 'расш…'
+                        : `${upload.progress}%`}
               </div>
-              <button type="button" className="mc-icon-btn" onClick={() => cancelUpload(upload)}><X size={13}/></button>
+              <button
+                type="button"
+                className="mc-icon-btn"
+                title="Принудительно остановить"
+                onClick={() => cancelUpload(upload)}
+              >
+                <X size={13}/>
+              </button>
             </div>
           ))}
         </div>
@@ -1584,6 +1826,12 @@ export default function CloudView({
           }}><Eye size={14}/> Открыть</button>
           <button type="button" onClick={() => { downloadItem(contextMenu.item); setContextMenu(null); }}><Download size={14}/> Скачать контейнер</button>
           <button type="button" onClick={() => { setDecryptTarget({ item: contextMenu.item, password: contextMenu.item.locked ? '' : masterPassword }); setContextMenu(null); }}><FileLock2 size={14}/> Расшифровать и сохранить</button>
+          {!contextMenu.item.isFolder ? (
+            <button type="button" onClick={() => {
+              setGdriveState({ open: true, tab: 'export', exportItem: contextMenu.item });
+              setContextMenu(null);
+            }}><Cloud size={14}/> Отправить в Google Drive</button>
+          ) : null}
           {!contextMenu.item.isFolder ? (
             contextMenu.item.locked ? (
               <button type="button" onClick={() => {
@@ -1906,6 +2154,18 @@ export default function CloudView({
           keyId={getKeyId()}
           onClose={() => setSyncOpen(false)}
           onFinished={refreshAll}
+        />
+      ) : null}
+
+      {gdriveState.open ? (
+        <GDrivePanel
+          cloudPath={path}
+          masterPassword={masterPassword}
+          initialTab={gdriveState.tab}
+          exportItem={gdriveState.exportItem}
+          onClose={() => setGdriveState({ open: false, tab: 'drive', exportItem: null })}
+          onImported={refreshAll}
+          pushToast={pushToast}
         />
       ) : null}
 

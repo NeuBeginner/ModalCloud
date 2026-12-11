@@ -91,6 +91,7 @@ INVALID_FILE_SIZE = 0xFFFFFFFF
 
 STATUS_SUCCESS = 0x00000000
 STATUS_UNSUCCESSFUL = -1073741823  # 0xC0000001
+STATUS_CANCELLED = -1073741536  # 0xC0000120
 
 # Эпоха FILETIME (1601-01-01) -> Unix epoch (1970-01-01) в 100-нс интервалах.
 _EPOCH_AS_FILETIME = 116444736000000000
@@ -169,6 +170,42 @@ class CF_PLACEHOLDER_CREATE_INFO(ctypes.Structure):
         ("Result", ctypes.c_long),
         ("CreateUsn", ctypes.c_int64),
     ]
+
+
+class CF_PROCESS_INFO(ctypes.Structure):
+    _fields_ = [
+        ("StructSize", wintypes.ULONG),
+        ("ProcessId", wintypes.DWORD),
+        ("ImagePath", wintypes.LPCWSTR),
+        ("PackageName", wintypes.LPCWSTR),
+        ("ApplicationId", wintypes.LPCWSTR),
+        ("CommandLine", wintypes.LPCWSTR),
+        ("SessionId", wintypes.DWORD),
+    ]
+
+
+_BACKGROUND_FETCH_PROCESSES = frozenset({
+    "explorer.exe",
+    "searchhost.exe",
+    "searchprotocolhost.exe",
+    "searchindexer.exe",
+    "searchfilterhost.exe",
+    "msmpeng.exe",
+    "nissrv.exe",
+    "dllhost.exe",
+    "prevhost.exe",
+    "shellexperiencehost.exe",
+    "startmenuexperiencehost.exe",
+    "pickerhost.exe",
+    "runtimebroker.exe",
+    "backgroundtaskhost.exe",
+    "svchost.exe",
+    "taskhostw.exe",
+    "consent.exe",
+    "smartscreen.exe",
+    "compattelrunner.exe",
+    "werfault.exe",
+})
 
 
 class CF_CALLBACK_INFO(ctypes.Structure):
@@ -416,6 +453,7 @@ class CloudFilesSyncRoot:
         sync_root_id: Optional[str] = None,
         log_cb: Optional[Callable[[str], None]] = None,
         hydrated_cb: Optional[Callable[[str, int], None]] = None,
+        is_locked_cb: Optional[Callable[[str], bool]] = None,
     ) -> None:
         self.local_root = Path(local_root).resolve()
         self.fetch_cb = fetch_cb
@@ -424,6 +462,7 @@ class CloudFilesSyncRoot:
         self.sync_root_id = (sync_root_id or "").strip()
         self.log_cb = log_cb
         self.hydrated_cb = hydrated_cb
+        self.is_locked_cb = is_locked_cb
 
         self._conn_key: Optional[int] = None
         self._cb_table = None
@@ -433,6 +472,7 @@ class CloudFilesSyncRoot:
         # Краткоживущий кэш для многочастейных FETCH_DATA одного файла.
         self._fetch_cache: dict[str, tuple[float, bytes]] = {}
         self._cache_lock = threading.Lock()
+        self._inflight_locks: dict[str, threading.Lock] = {}
 
     def _log(self, msg: str) -> None:
         if self.log_cb:
@@ -499,7 +539,7 @@ class CloudFilesSyncRoot:
                 str(self.local_root),
                 self._cb_table,
                 None,
-                CF_CONNECT_FLAG_REQUIRE_FULL_FILE_PATH,
+                CF_CONNECT_FLAG_REQUIRE_FULL_FILE_PATH | CF_CONNECT_FLAG_REQUIRE_PROCESS_INFO,
                 ctypes.byref(conn_key),
             )
             _check_hr(hr, "CfConnectSyncRoot")
@@ -555,8 +595,8 @@ class CloudFilesSyncRoot:
         return ""
 
     def _get_cached_payload(self, rel_path: str) -> bytes:
-        now = time.monotonic()
         with self._cache_lock:
+            now = time.monotonic()
             # Чистим устаревшие записи (> 15 сек).
             expired = [k for k, (ts, _) in self._fetch_cache.items() if now - ts > 15.0]
             for k in expired:
@@ -564,14 +604,33 @@ class CloudFilesSyncRoot:
             hit = self._fetch_cache.get(rel_path)
             if hit is not None:
                 return hit[1]
+            file_lock = self._inflight_locks.setdefault(rel_path, threading.Lock())
 
-        data = self.fetch_cb(rel_path)
-        with self._cache_lock:
-            self._fetch_cache[rel_path] = (time.monotonic(), data)
-        return data
+        with file_lock:
+            with self._cache_lock:
+                hit = self._fetch_cache.get(rel_path)
+                if hit is not None:
+                    return hit[1]
+            data = self.fetch_cb(rel_path)
+            with self._cache_lock:
+                self._fetch_cache[rel_path] = (time.monotonic(), data)
+            return data
 
     def _on_cancel_fetch_data(self, cb_info_ptr, cb_params_ptr) -> None:
         return
+
+    @staticmethod
+    def _extract_process_name(info: CF_CALLBACK_INFO) -> str:
+        if not info.ProcessInfo:
+            return ""
+        try:
+            proc_info = CF_PROCESS_INFO.from_address(info.ProcessInfo)
+            img = str(proc_info.ImagePath or "")
+            if not img:
+                return ""
+            return img.replace("\\", "/").rsplit("/", 1)[-1].lower()
+        except Exception:
+            return ""
 
     def _on_fetch_data(self, cb_info_ptr, cb_params_ptr) -> None:
         c, _ = _ensure_dlls()
@@ -582,6 +641,30 @@ class CloudFilesSyncRoot:
         rel_path = self._resolve_rel_from_cb(info)
         req_off = int(params.RequiredFileOffset)
         req_len = int(params.RequiredLength)
+
+        if self.is_locked_cb and rel_path:
+            proc_name = self._extract_process_name(info)
+            try:
+                is_locked = bool(self.is_locked_cb(rel_path))
+            except Exception:
+                is_locked = False
+            if is_locked:
+                if not proc_name or proc_name in _BACKGROUND_FETCH_PROCESSES:
+                    self._log(
+                        f"Пропущен фоновый запрос ({proc_name or 'system'}) к защищённому файлу «{rel_path}»"
+                    )
+                    self._transfer_data(
+                        c,
+                        info.ConnectionKey,
+                        info.TransferKey,
+                        info.RequestKey,
+                        req_off,
+                        b"",
+                        STATUS_CANCELLED,
+                        length=req_len,
+                    )
+                    return
+                self._log(f"Запрос доступа к защищённому файлу «{rel_path}» (процесс: {proc_name})")
 
         try:
             payload = self._get_cached_payload(rel_path)
@@ -620,6 +703,18 @@ class CloudFilesSyncRoot:
                     self.hydrated_cb(rel_path, total_len)
                 except Exception:
                     pass
+        except PermissionError as exc:
+            self._log(f"Требуется пароль для «{rel_path}»: {exc}")
+            self._transfer_data(
+                c,
+                info.ConnectionKey,
+                info.TransferKey,
+                info.RequestKey,
+                req_off,
+                b"",
+                STATUS_CANCELLED,
+                length=req_len,
+            )
         except Exception as exc:
             self._log(f"Ошибка подгрузки по запросу «{rel_path}»: {exc}")
             hr = self._transfer_data(

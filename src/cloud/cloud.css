@@ -660,24 +660,65 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
   margin-bottom: 8px;
   font-size: 13px;
   color: var(--mc-muted);
 }
 
+.mc-upload-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.mc-upload-stop-all {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  border: 1px solid rgba(248, 113, 113, 0.45);
+  background: rgba(239, 68, 68, 0.14);
+  color: #fca5a5;
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.mc-upload-stop-all:hover {
+  background: rgba(239, 68, 68, 0.28);
+  color: #fecaca;
+}
+
 .mc-upload-row {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 70px 34px 28px;
+  grid-template-columns: minmax(0, 1fr) 70px 42px 28px;
   align-items: center;
   gap: 8px;
   padding: 5px 0;
 }
 
 .mc-upload-name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   font-size: 12.5px;
+}
+
+.mc-upload-name > span:last-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.mc-upload-dir {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  color: var(--mc-muted);
 }
 
 .mc-upload-bar {

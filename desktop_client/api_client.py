@@ -90,13 +90,19 @@ def _extract_detail(response: httpx.Response) -> str:
 class ModalCloudClient:
     """Потокобезопасный клиент API ModalCloud."""
 
-    def __init__(self, base_url: str, timeout: float = 120.0):
+    def __init__(
+        self,
+        base_url: str,
+        timeout: float = 120.0,
+        extra_headers: Optional[dict[str, str]] = None,
+    ):
         self.base_url = self._normalize_base_url(base_url)
         self._lock = threading.Lock()
         self._client = httpx.Client(
             base_url=self.base_url,
             timeout=httpx.Timeout(timeout, connect=30.0),
             limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
+            headers=dict(extra_headers or {}),
             follow_redirects=True,
         )
         self._auth_key: Optional[bytes] = None
@@ -272,6 +278,30 @@ class ModalCloudClient:
             raise ModalApiError(_extract_detail(resp), resp.status_code)
         return resp.json().get("tree", [])
 
+    def list_all_folders(self) -> list[str]:
+        """Возвращает плоский отсортированный список всех папок на Modal (с fallback на tree)."""
+        try:
+            resp = self._request("GET", "/api/folders", retries=1)
+            if resp.status_code == 200:
+                raw_folders = resp.json().get("folders") or []
+                cleaned = {str(p).strip("/") for p in raw_folders if str(p).strip("/")}
+                return sorted(cleaned, key=str.lower)
+        except ModalApiError:
+            pass
+
+        tree = self.list_folder_tree()
+        found: set[str] = set()
+
+        def walk(nodes: list[dict]) -> None:
+            for node in nodes:
+                rel = str(node.get("path") or "").strip("/")
+                if rel:
+                    found.add(rel)
+                walk(node.get("children") or [])
+
+        walk(tree)
+        return sorted(found, key=str.lower)
+
     def list_remote_tree(
         self,
         cloud_base: str = "",
@@ -283,26 +313,43 @@ class ModalCloudClient:
         """
         base = cloud_base.strip("/")
 
+        def rel_to_base(full_path: str) -> str:
+            clean = full_path.strip("/")
+            if not base:
+                return clean
+            if clean == base:
+                return ""
+            prefix = f"{base}/"
+            return clean[len(prefix) :] if clean.startswith(prefix) else clean
+
         # Пробуем опциональный быстрый индекс на сервере, если он есть.
         try:
             fast_resp = self._request("GET", "/api/sync/tree", params={"base": base}, retries=0)
             if fast_resp.status_code == 200:
                 payload = fast_resp.json()
-                folders = {
-                    f["path"]: RemoteFolder(path=f["path"], name=f["name"], modified=int(f.get("modified") or 0))
-                    for f in payload.get("folders", [])
-                }
-                files = {
-                    f["path"]: RemoteFile(
-                        path=f["path"],
-                        name=f["name"],
-                        size=int(f.get("size") or 0),
-                        modified=int(f.get("modified") or 0),
-                        scope=str(f.get("scope") or "master"),
-                        locked=bool(f.get("locked") or f.get("scope") == "file"),
-                    )
-                    for f in payload.get("files", [])
-                }
+                folders: dict[str, RemoteFolder] = {}
+                for f in payload.get("folders", []):
+                    full_p = str(f.get("path") or "").strip("/")
+                    rel_p = rel_to_base(full_p)
+                    if rel_p:
+                        folders[rel_p] = RemoteFolder(
+                            path=full_p,
+                            name=str(f.get("name") or rel_p.split("/")[-1]),
+                            modified=int(f.get("modified") or 0),
+                        )
+                files: dict[str, RemoteFile] = {}
+                for f in payload.get("files", []):
+                    full_p = str(f.get("path") or "").strip("/")
+                    rel_p = rel_to_base(full_p)
+                    if rel_p:
+                        files[rel_p] = RemoteFile(
+                            path=full_p,
+                            name=str(f.get("name") or rel_p.split("/")[-1]),
+                            size=int(f.get("size") or 0),
+                            modified=int(f.get("modified") or 0),
+                            scope=str(f.get("scope") or "master"),
+                            locked=bool(f.get("locked") or f.get("scope") == "file"),
+                        )
                 return folders, files
         except ModalApiError:
             pass
@@ -325,15 +372,6 @@ class ModalCloudClient:
 
         folders_out: dict[str, RemoteFolder] = {}
         files_out: dict[str, RemoteFile] = {}
-
-        def rel_to_base(full_path: str) -> str:
-            clean = full_path.strip("/")
-            if not base:
-                return clean
-            if clean == base:
-                return ""
-            prefix = f"{base}/"
-            return clean[len(prefix) :] if clean.startswith(prefix) else clean
 
         with ThreadPoolExecutor(max_workers=max(1, min(max_workers, len(dirs_to_scan)))) as pool:
             futures = {pool.submit(self.list_dir, d): d for d in dirs_to_scan}
@@ -696,3 +734,275 @@ class ModalCloudClient:
             raise ModalApiError(f"Ошибка скачивания {full_cloud_path}: {exc}") from exc
 
         return b"".join(chunks)
+
+    # ---------- Прямой перенос Google Drive <-> Modal ----------
+
+    def get_gdrive_config(self) -> dict:
+        resp = self._request("GET", "/api/gdrive/config", retries=1)
+        if resp.status_code != 200:
+            raise ModalApiError(_extract_detail(resp), resp.status_code)
+        return resp.json()
+
+    def get_gdrive_container_header(self, cloud_path: str) -> dict:
+        resp = self._request("GET", "/api/gdrive/container-header", params={"path": cloud_path}, retries=1)
+        if resp.status_code != 200:
+            raise ModalApiError(_extract_detail(resp), resp.status_code)
+        return resp.json()
+
+    def start_gdrive_import(
+        self,
+        mode: str,
+        key_b64: str,
+        salt_b64: str,
+        iterations: int = 600_000,
+        *,
+        file_id: Optional[str] = None,
+        url: Optional[str] = None,
+        access_token: Optional[str] = None,
+        refresh_token: Optional[str] = None,
+        client_id: Optional[str] = None,
+        client_secret: Optional[str] = None,
+        target_folder: str = "",
+        custom_name: Optional[str] = None,
+        expected_total_bytes: Optional[int] = None,
+        target_modal_token_id: Optional[str] = None,
+        target_modal_token_secret: Optional[str] = None,
+        target_modal_volume_name: Optional[str] = None,
+        target_modal_environment: Optional[str] = None,
+    ) -> dict:
+        payload: dict[str, object] = {
+            "mode": mode,
+            "target_folder": target_folder or "",
+            "key_b64": key_b64,
+            "salt_b64": salt_b64,
+            "iterations": iterations,
+        }
+        if file_id is not None:
+            payload["file_id"] = file_id
+        if url is not None:
+            payload["url"] = url
+        if access_token is not None:
+            payload["access_token"] = access_token
+        if refresh_token:
+            payload["refresh_token"] = refresh_token
+        if client_id:
+            payload["client_id"] = client_id
+        if client_secret:
+            payload["client_secret"] = client_secret
+        if custom_name is not None:
+            payload["custom_name"] = custom_name
+        if expected_total_bytes is not None and expected_total_bytes > 0:
+            payload["expected_total_bytes"] = int(expected_total_bytes)
+        if target_modal_token_id and target_modal_token_secret:
+            payload["target_modal_token_id"] = target_modal_token_id
+            payload["target_modal_token_secret"] = target_modal_token_secret
+            if target_modal_volume_name:
+                payload["target_modal_volume_name"] = target_modal_volume_name
+            if target_modal_environment:
+                payload["target_modal_environment"] = target_modal_environment
+
+        resp = self._request("POST", "/api/gdrive/import", json=payload, retries=0)
+        if resp.status_code != 200:
+            raise ModalApiError(_extract_detail(resp), resp.status_code)
+        return resp.json()
+
+    def start_gdrive_export(
+        self,
+        cloud_path: str,
+        key_b64: str,
+        access_token: str,
+        *,
+        refresh_token: Optional[str] = None,
+        client_id: Optional[str] = None,
+        client_secret: Optional[str] = None,
+        drive_folder_id: Optional[str] = None,
+        custom_name: Optional[str] = None,
+    ) -> dict:
+        payload: dict[str, object] = {
+            "path": cloud_path,
+            "key_b64": key_b64,
+            "access_token": access_token,
+        }
+        if refresh_token:
+            payload["refresh_token"] = refresh_token
+        if client_id:
+            payload["client_id"] = client_id
+        if client_secret:
+            payload["client_secret"] = client_secret
+        if drive_folder_id is not None:
+            payload["drive_folder_id"] = drive_folder_id
+        if custom_name is not None:
+            payload["custom_name"] = custom_name
+
+        resp = self._request("POST", "/api/gdrive/export", json=payload, retries=0)
+        if resp.status_code != 200:
+            raise ModalApiError(_extract_detail(resp), resp.status_code)
+        return resp.json()
+
+    def start_gdrive_export_batch(
+        self,
+        *,
+        folders: Optional[list[str]] = None,
+        files: Optional[list[str]] = None,
+        password: str = "",
+        file_password: str = "",
+        access_token: str,
+        refresh_token: Optional[str] = None,
+        client_id: Optional[str] = None,
+        client_secret: Optional[str] = None,
+        drive_folder_id: Optional[str] = None,
+    ) -> dict:
+        """Запускает пакетный параллельный экспорт папок и файлов Modal -> Google Drive за 1 запрос."""
+        payload: dict[str, object] = {
+            "folders": list(folders or []),
+            "files": list(files or []),
+            "access_token": access_token,
+        }
+        if password:
+            payload["password"] = password
+        if file_password:
+            payload["file_password"] = file_password
+        if refresh_token:
+            payload["refresh_token"] = refresh_token
+        if client_id:
+            payload["client_id"] = client_id
+        if client_secret:
+            payload["client_secret"] = client_secret
+        if drive_folder_id is not None:
+            payload["drive_folder_id"] = drive_folder_id
+
+        resp = self._request("POST", "/api/gdrive/export-batch", json=payload, retries=0)
+        if resp.status_code != 200:
+            raise ModalApiError(_extract_detail(resp), resp.status_code)
+        return resp.json()
+
+    def start_gdrive_transfer(
+        self,
+        *,
+        items: list[dict],
+        src_access_token: str,
+        dst_access_token: str,
+        src_refresh_token: Optional[str] = None,
+        src_client_id: Optional[str] = None,
+        src_client_secret: Optional[str] = None,
+        src_email: Optional[str] = None,
+        dst_refresh_token: Optional[str] = None,
+        dst_client_id: Optional[str] = None,
+        dst_client_secret: Optional[str] = None,
+        dst_email: Optional[str] = None,
+        dst_folder_id: Optional[str] = None,
+    ) -> dict:
+        """Запускает гибридный прямой перенос папок и файлов Google Drive -> Google Drive."""
+        payload: dict[str, object] = {
+            "items": list(items or []),
+            "src_access_token": src_access_token,
+            "dst_access_token": dst_access_token,
+        }
+        if src_refresh_token:
+            payload["src_refresh_token"] = src_refresh_token
+        if src_client_id:
+            payload["src_client_id"] = src_client_id
+        if src_client_secret:
+            payload["src_client_secret"] = src_client_secret
+        if src_email:
+            payload["src_email"] = src_email
+        if dst_refresh_token:
+            payload["dst_refresh_token"] = dst_refresh_token
+        if dst_client_id:
+            payload["dst_client_id"] = dst_client_id
+        if dst_client_secret:
+            payload["dst_client_secret"] = dst_client_secret
+        if dst_email:
+            payload["dst_email"] = dst_email
+        if dst_folder_id is not None:
+            payload["dst_folder_id"] = dst_folder_id
+
+        resp = self._request("POST", "/api/gdrive/transfer", json=payload, retries=0)
+        if resp.status_code != 200:
+            raise ModalApiError(_extract_detail(resp), resp.status_code)
+        return resp.json()
+
+    def start_modal_import(
+        self,
+        source_url: str,
+        source_auth_key_b64: str,
+        items: list[dict],
+        *,
+        source_folders: Optional[list[str]] = None,
+        source_auth_label: str = "modalcloud-auth-v2",
+        target_folder: str = "",
+        delete_source: bool = False,
+        skip_existing: bool = False,
+        source_remote_headers: Optional[dict[str, str]] = None,
+        source_password: Optional[str] = None,
+        target_key_b64: Optional[str] = None,
+        target_salt_b64: Optional[str] = None,
+        target_iterations: int = 600_000,
+        target_modal_token_id: Optional[str] = None,
+        target_modal_token_secret: Optional[str] = None,
+        target_modal_volume_name: Optional[str] = None,
+        target_modal_environment: Optional[str] = None,
+    ) -> dict:
+        payload: dict[str, object] = {
+            "source_url": source_url.strip().rstrip("/"),
+            "source_auth_key_b64": source_auth_key_b64,
+            "source_auth_label": source_auth_label,
+            "items": items,
+            "target_folder": target_folder or "",
+            "delete_source": bool(delete_source),
+            "skip_existing": bool(skip_existing),
+        }
+        if source_folders:
+            payload["source_folders"] = list(source_folders)
+        if source_remote_headers:
+            payload["source_remote_headers"] = source_remote_headers
+        if source_password:
+            payload["source_password"] = source_password
+        if target_key_b64 and target_salt_b64:
+            payload["target_key_b64"] = target_key_b64
+            payload["target_salt_b64"] = target_salt_b64
+            payload["target_iterations"] = int(target_iterations)
+        if target_modal_token_id and target_modal_token_secret:
+            payload["target_modal_token_id"] = target_modal_token_id
+            payload["target_modal_token_secret"] = target_modal_token_secret
+            if target_modal_volume_name:
+                payload["target_modal_volume_name"] = target_modal_volume_name
+            if target_modal_environment:
+                payload["target_modal_environment"] = target_modal_environment
+
+        resp = self._request("POST", "/api/modal/import", json=payload, retries=0)
+        if resp.status_code != 200:
+            raise ModalApiError(_extract_detail(resp), resp.status_code)
+        return resp.json()
+
+    def get_gdrive_job(self, job_id: str) -> dict:
+        resp = self._request("GET", f"/api/gdrive/jobs/{job_id}", retries=1)
+        if resp.status_code != 200:
+            raise ModalApiError(_extract_detail(resp), resp.status_code)
+        return resp.json()
+
+    def list_gdrive_jobs(self) -> list[dict]:
+        resp = self._request("GET", "/api/gdrive/jobs", retries=1)
+        if resp.status_code != 200:
+            raise ModalApiError(_extract_detail(resp), resp.status_code)
+        data = resp.json()
+        return list(data.get("jobs") or [])
+
+    def cancel_gdrive_job(self, job_id: str) -> dict:
+        resp = self._request("POST", f"/api/gdrive/jobs/{job_id}/cancel", retries=0)
+        if resp.status_code != 200:
+            raise ModalApiError(_extract_detail(resp), resp.status_code)
+        return resp.json()
+
+    def delete_gdrive_job(self, job_id: str) -> dict:
+        resp = self._request("DELETE", f"/api/gdrive/jobs/{job_id}", retries=0)
+        if resp.status_code != 200:
+            raise ModalApiError(_extract_detail(resp), resp.status_code)
+        return resp.json()
+
+    def clear_gdrive_jobs(self, statuses: Optional[list[str]] = None) -> dict:
+        payload = {"statuses": statuses} if statuses else {}
+        resp = self._request("POST", "/api/gdrive/jobs/clear", json=payload, retries=0)
+        if resp.status_code != 200:
+            raise ModalApiError(_extract_detail(resp), resp.status_code)
+        return resp.json()

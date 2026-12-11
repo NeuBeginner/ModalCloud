@@ -12,9 +12,13 @@
 - Защита от Directory Traversal (безопасное разрешение путей)
 """
 
+import asyncio
 import base64
+import contextlib
+import errno
 import hashlib
 import hmac
+import importlib.util
 import io
 import json
 import mimetypes
@@ -22,21 +26,27 @@ import os
 import re
 import secrets
 import shutil
+import tempfile
 import threading
 import time
+import traceback
 import uuid
+import weakref
 import zipfile
 from pathlib import Path
-from typing import List, Optional
-from urllib.parse import quote, unquote
+from typing import Any, Callable, List, Optional
+from urllib.parse import quote, unquote, urlparse
 
+import httpx
 import modal
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
+
+import gdrive_bridge
 
 VAULT_DIR = "/data/vault"
 
@@ -46,7 +56,7 @@ LOCAL_DIST = Path(__file__).resolve().parent / "dist"
 DIST_DIR = Path("/app/dist") if Path("/app/dist").is_dir() else LOCAL_DIST
 
 CONTAINER_FORMAT = "MODALCLOUD"
-MAX_UPLOAD_SIZE = 100 * 1024 * 1024 * 1024  # 100 GB (102400 MB)
+MAX_UPLOAD_SIZE = 128 * 1024 * 1024 * 1024  # 128 GiB (вмещает 100 GiB файл + накладные расходы контейнера v3)
 CHUNK_SIZE = 4 * 1024 * 1024  # 4 MB
 CONTAINER_HEADER_RE = re.compile(rb'"format"\s*:\s*"MODALCLOUD"')
 # Обязательные поля настоящего контейнера: без них файл — не контейнер.
@@ -151,21 +161,47 @@ def is_text_file(path: Path) -> bool:
         return False
 
 
-def dir_size(path: Path) -> int:
-    """Рекурсивный размер каталога в байтах (без скрытых элементов)."""
+def dir_stats(
+    path: Path,
+    root: Path | None = None,
+    hidden: set[str] | None = None,
+) -> tuple[int, int]:
+    """Возвращает (total_bytes, file_count) для каталога без скрытых элементов."""
     total = 0
+    file_count = 0
     try:
         for base, dirs, files in os.walk(path):
-            dirs[:] = [d for d in dirs if not d.startswith(".")]
+            kept_dirs = []
+            for d in dirs:
+                if d.startswith("."):
+                    continue
+                if hidden and root is not None:
+                    rel_d = str((Path(base) / d).relative_to(root)).replace("\\", "/")
+                    if rel_d in hidden:
+                        continue
+                kept_dirs.append(d)
+            dirs[:] = kept_dirs
             for name in files:
                 if name.startswith("."):
                     continue
+                full = Path(base) / name
+                if hidden and root is not None:
+                    rel_f = str(full.relative_to(root)).replace("\\", "/")
+                    if rel_f in hidden:
+                        continue
                 try:
-                    total += (Path(base) / name).stat().st_size
+                    total += full.stat().st_size
+                    file_count += 1
                 except OSError:
                     continue
     except OSError:
-        return 0
+        return 0, 0
+    return total, file_count
+
+
+def dir_size(path: Path) -> int:
+    """Рекурсивный размер каталога в байтах (без скрытых элементов)."""
+    total, _ = dir_stats(path)
     return total
 
 
@@ -748,27 +784,55 @@ def apply_rel_path(parent_dir: Path, rel_path: Optional[str]) -> Path:
     return parent_dir / Path(*parts)
 
 
+_storage_used_cache: dict = {"root": None, "ts": 0.0, "bytes": 0}
+_storage_used_lock = threading.Lock()
+STORAGE_USED_CACHE_TTL = 120.0
+
+
+def adjust_storage_used_cache(delta_bytes: int) -> None:
+    """Инкрементально обновляет кэш занятого места без повторного обхода FUSE."""
+    if delta_bytes == 0:
+        return
+    root_key = str(vault_root())
+    with _storage_used_lock:
+        if _storage_used_cache["root"] == root_key:
+            _storage_used_cache["bytes"] = max(0, int(_storage_used_cache["bytes"]) + int(delta_bytes))
+            _storage_used_cache["ts"] = time.monotonic()
+
+
 def storage_used_bytes() -> int:
-    """Считает занятое место (только пользовательские файлы, без служебных каталогов)."""
+    """Считает занятое место (с кэшем и блокировкой, чтобы не дублировать обход FUSE)."""
     root = vault_root()
-    used = 0
-    for base, dirs, files in os.walk(root):
-        dirs[:] = [d for d in dirs if not d.startswith(".")]
-        for name in files:
-            if name.startswith("."):
-                continue
-            try:
-                used += (Path(base) / name).stat().st_size
-            except OSError:
-                continue
-    return used
+    root_key = str(root)
+    with _storage_used_lock:
+        now = time.monotonic()
+        if (
+            _storage_used_cache["root"] == root_key
+            and (now - _storage_used_cache["ts"]) < STORAGE_USED_CACHE_TTL
+        ):
+            return _storage_used_cache["bytes"]
+
+        used = 0
+        for base, dirs, files in os.walk(root):
+            dirs[:] = [d for d in dirs if not d.startswith(".")]
+            for name in files:
+                if name.startswith("."):
+                    continue
+                try:
+                    used += (Path(base) / name).stat().st_size
+                except OSError:
+                    continue
+        _storage_used_cache["root"] = root_key
+        _storage_used_cache["ts"] = time.monotonic()
+        _storage_used_cache["bytes"] = used
+        return used
 
 
 def check_quota(incoming: int) -> None:
     """Проверяет, что после загрузки хранилище не превысит установленную квоту."""
     if QUOTA_BYTES <= 0 or incoming <= 0:
         return
-    if storage_used_bytes() + incoming > QUOTA_BYTES:
+    if incoming > QUOTA_BYTES or storage_used_bytes() + incoming > QUOTA_BYTES:
         raise HTTPException(
             status_code=413,
             detail=f"Превышена квота хранилища ({format_max_size(QUOTA_BYTES)})."
@@ -787,10 +851,12 @@ def format_max_size(size_bytes: int) -> str:
 
 app = modal.App("modalcloud")
 volume = modal.Volume.from_name("modalcloud-vault-volume", create_if_missing=True)
+gdrive_jobs_dict = modal.Dict.from_name("modalcloud-gdrive-jobs", create_if_missing=True)
 
 image = (
     modal.Image.debian_slim(python_version="3.11")
-    .pip_install("fastapi", "uvicorn", "python-multipart", "pillow")
+    .pip_install("fastapi", "uvicorn", "python-multipart", "pillow", "cryptography", "httpx[http2]")
+    .add_local_python_source("gdrive_bridge")
     .add_local_dir(
         str(LOCAL_DIST),
         remote_path="/app/dist",
@@ -799,6 +865,84 @@ image = (
 )
 
 api = FastAPI(title="ModalCloud Vault API")
+
+_REMOTE_AUTH_TTL_SEC = 120.0
+_remote_auth_cache: dict[tuple[str, str, str], tuple[float, dict]] = {}
+
+
+def _extract_remote_volume_headers(request: Request) -> Optional[tuple[str, str, str, Optional[str]]]:
+    """Извлекает учётные данные удалённого Modal Volume из заголовков запроса, если они переданы."""
+    tid = (request.headers.get("x-modal-target-token-id") or "").strip()
+    tsec = (request.headers.get("x-modal-target-token-secret") or "").strip()
+    if not tid or not tsec:
+        return None
+    vol_name = (request.headers.get("x-modal-target-volume") or "modalcloud-vault-volume").strip() or "modalcloud-vault-volume"
+    env_name = (request.headers.get("x-modal-target-env") or "").strip() or None
+    return tid, tsec, vol_name, env_name
+
+
+async def _open_remote_volume(remote_creds: tuple[str, str, str, Optional[str]]):
+    """Открывает объект удалённого Modal Volume по учётным данным токена."""
+    token_id, token_secret, volume_name, environment_name = remote_creds
+    client = await modal.Client.from_credentials.aio(token_id, token_secret)
+    return modal.Volume.from_name(
+        volume_name or "modalcloud-vault-volume",
+        environment_name=environment_name or None,
+        client=client,
+    )
+
+
+def _normalize_remote_rel(path: str) -> str:
+    """Нормализует относительный путь внутри /vault и отклоняет обход каталогов."""
+    raw = (path or "").replace("\\", "/").strip("/")
+    if not raw or raw == ".":
+        return ""
+    parts: list[str] = []
+    for part in raw.split("/"):
+        if not part or part == ".":
+            continue
+        if part == "..":
+            raise HTTPException(status_code=400, detail="Недопустимый путь.")
+        parts.append(part)
+    return "/".join(parts)
+
+
+async def _load_remote_volume_auth(
+    token_id: str,
+    token_secret: str,
+    volume_name: str = "modalcloud-vault-volume",
+    environment_name: Optional[str] = None,
+) -> dict:
+    """Читает /vault/.meta/auth.json из удалённого Modal Volume с кратковременным кэшированием."""
+    cache_key = (token_id, volume_name or "modalcloud-vault-volume", environment_name or "")
+    now = time.monotonic()
+    cached = _remote_auth_cache.get(cache_key)
+    if cached and (now - cached[0]) < _REMOTE_AUTH_TTL_SEC:
+        return cached[1]
+
+    client = await modal.Client.from_credentials.aio(token_id, token_secret)
+    vol = modal.Volume.from_name(
+        volume_name or "modalcloud-vault-volume",
+        environment_name=environment_name or None,
+        client=client,
+    )
+    chunks: list[bytes] = []
+    try:
+        async for chunk in vol.read_file.aio("/vault/.meta/auth.json"):
+            chunks.append(chunk)
+    except Exception:
+        return {}
+
+    try:
+        data = json.loads(b"".join(chunks).decode("utf-8"))
+        if not isinstance(data, dict):
+            data = {}
+    except Exception:
+        data = {}
+
+    if data.get("key"):
+        _remote_auth_cache[cache_key] = (now, data)
+    return data
 
 
 @api.middleware("http")
@@ -825,11 +969,22 @@ async def vault_auth_middleware(request: Request, call_next):
             )
 
         candidates = request_path_candidates(request)
-        if not verify_request_signature(get_auth_state(), parsed, request.method, candidates):
-            # Локальный кэш Volume мог устареть — перечитываем и проверяем ещё раз.
-            await reload_volume()
-            if not verify_request_signature(get_auth_state(force=True), parsed, request.method, candidates):
-                return JSONResponse(status_code=401, content={"detail": "Сессия недействительна. Войдите заново."})
+        remote_creds = _extract_remote_volume_headers(request)
+        verified = False
+        if remote_creds is None:
+            verified = verify_request_signature(get_auth_state(), parsed, request.method, candidates)
+            if not verified:
+                # Локальный кэш Volume мог устареть — перечитываем и проверяем ещё раз.
+                await reload_volume()
+                verified = verify_request_signature(get_auth_state(force=True), parsed, request.method, candidates)
+        else:
+            remote_auth = await _load_remote_volume_auth(*remote_creds)
+            if remote_auth and verify_request_signature(remote_auth, parsed, request.method, candidates):
+                verified = True
+                request.state.remote_auth_state = remote_auth
+
+        if not verified:
+            return JSONResponse(status_code=401, content={"detail": "Сессия недействительна. Войдите заново."})
 
         # Одноразовый nonce: повтор перехваченной подписи отклоняется.
         if not consume_nonce(parsed["nonce"]):
@@ -876,14 +1031,27 @@ class MoveRequest(BaseModel):
 
 
 # --- Path Helpers & Security ---
+def _truncate_utf8_bytes(text: str, max_bytes: int) -> str:
+    """Обрезает строку так, чтобы её UTF-8 представление не превышало max_bytes байт."""
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+    return encoded[:max_bytes].decode("utf-8", errors="ignore")
+
+
 def sanitize_filename(filename: Optional[str]) -> str:
-    """Приводит имя файла/папки к безопасному виду, сохраняя оригинальное имя и любое расширение."""
+    """Приводит имя файла/папки к безопасному виду (до 200 байт UTF-8), сохраняя .modalcloud."""
     base = os.path.basename(filename or "")
     clean = "".join(c for c in base if c.isalnum() or c in "._- ")
     clean = clean.strip(". ")
     if not clean:
         clean = f"vault_file_{int(time.time())}"
-    return clean[:200]
+    suffix = ".modalcloud"
+    if clean.lower().endswith(suffix) and len(clean) > len(suffix):
+        stem = clean[: -len(suffix)].rstrip(". ")
+        stem = _truncate_utf8_bytes(stem, 200 - len(suffix)).rstrip(". ") or f"vault_file_{int(time.time())}"
+        return f"{stem}{clean[-len(suffix):]}"
+    return _truncate_utf8_bytes(clean, 200).rstrip(". ") or f"vault_file_{int(time.time())}"
 
 
 def resolve_vault_path(rel_path: Optional[str], allow_root: bool = False) -> Path:
@@ -1002,21 +1170,81 @@ def read_container_meta(path: Path) -> Optional[dict]:
     return meta if meta.get("format") == "MODALCLOUD" else None
 
 
+_volume_sync_locks: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+_volume_io_state: dict = {"active": 0, "last_reload": 0.0}
+VOLUME_RELOAD_MIN_INTERVAL = 1.0
+
+
+def _get_volume_sync_lock() -> asyncio.Lock:
+    """Возвращает asyncio.Lock, привязанный к текущему event loop."""
+    loop = asyncio.get_running_loop()
+    lock = _volume_sync_locks.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _volume_sync_locks[loop] = lock
+    return lock
+
+
+@contextlib.asynccontextmanager
+async def volume_io_guard():
+    """Координирует файловые операции в Volume с вызовами reload/commit.
+
+    Не позволяет volume.reload() перемонтировать FUSE, пока идёт запись или
+    создание каталогов в хранилище.
+    """
+    lock = _get_volume_sync_lock()
+    async with lock:
+        _volume_io_state["active"] += 1
+    try:
+        yield
+    finally:
+        _volume_io_state["active"] = max(0, _volume_io_state["active"] - 1)
+
+
+def ensure_dir(path: Path) -> None:
+    """Безопасно создаёт каталог в Modal Volume, избегая лишнего mkdir поверх существующего."""
+    if path.is_dir():
+        return
+    for attempt in range(3):
+        try:
+            path.mkdir(parents=True, exist_ok=True)
+            return
+        except OSError as exc:
+            if path.is_dir():
+                return
+            if exc.errno in (errno.EPERM, errno.EBUSY) and attempt < 2:
+                time.sleep(0.15 * (attempt + 1))
+                continue
+            raise
+
+
 async def commit_volume() -> None:
     """Фиксирует изменения Volume; ошибка не должна ломать сам запрос."""
-    try:
-        await run_in_threadpool(volume.commit)
-        _metadata_state["dirty"] = False
-    except Exception as exc:
-        print(f"Volume commit error: {exc}")
+    lock = _get_volume_sync_lock()
+    async with lock:
+        try:
+            await run_in_threadpool(volume.commit)
+            _metadata_state["dirty"] = False
+        except Exception as exc:
+            print(f"Volume commit error: {exc}")
 
 
-async def reload_volume() -> None:
-    """Обновляет содержимое Volume из хранилища."""
-    try:
-        await run_in_threadpool(volume.reload)
-    except Exception as exc:
-        print(f"Volume reload error: {exc}")
+async def reload_volume(force: bool = False) -> None:
+    """Обновляет содержимое Volume из хранилища без гонки с активным I/O."""
+    if _volume_io_state["active"] > 0:
+        return
+    lock = _get_volume_sync_lock()
+    async with lock:
+        if _volume_io_state["active"] > 0:
+            return
+        now = time.monotonic()
+        if not force and (now - _volume_io_state["last_reload"] < VOLUME_RELOAD_MIN_INTERVAL):
+            return
+        try:
+            await run_in_threadpool(volume.reload)
+            _volume_io_state["last_reload"] = time.monotonic()
+        except Exception as exc:
+            print(f"Volume reload error: {exc}")
 
 
 # --- API Endpoints ---
@@ -1038,8 +1266,22 @@ class AuthInitRequest(BaseModel):
 
 
 @api.get("/api/auth/status")
-async def auth_status():
+async def auth_status(request: Request):
     """Состояние хранилища: настроено ли оно и какая соль используется."""
+    remote_creds = _extract_remote_volume_headers(request)
+    if remote_creds is not None:
+        auth = await _load_remote_volume_auth(*remote_creds)
+        initialized = bool(auth.get("key"))
+        return {
+            "initialized": initialized,
+            "salt": auth.get("salt") if initialized else None,
+            "iterations": AUTH_ITERATIONS,
+            "label": AUTH_LABEL,
+            "signature_window": AUTH_SIGNATURE_WINDOW,
+            "key_id": auth.get("key_id") if initialized else None,
+            "server_time": int(time.time()),
+        }
+
     await reload_volume()
     auth = get_auth_state(force=True)
     initialized = bool(auth.get("key"))
@@ -1108,13 +1350,13 @@ class AuthRekeyRequest(BaseModel):
 
 
 @api.get("/api/auth/state")
-async def auth_state():
+async def auth_state(request: Request):
     """Текущее состояние ключа хранилища (только для подписанных запросов).
 
     Отдаёт соль предыдущей эпохи, если она ещё доступна: клиенту она нужна,
     чтобы продолжить перешифровку файлов после смены мастер-пароля.
     """
-    auth = get_auth_state()
+    auth = getattr(request.state, "remote_auth_state", None) or get_auth_state()
     if not auth.get("key"):
         raise HTTPException(status_code=404, detail="Хранилище не настроено.")
     previous = auth.get("prev") if isinstance(auth.get("prev"), dict) else None
@@ -1192,9 +1434,143 @@ async def auth_rekey(req: AuthRekeyRequest):
     }
 
 
+def _build_breadcrumbs(current_rel: str) -> list[dict]:
+    """Строит хлебные крошки для навигации по каталогам."""
+    breadcrumbs = [{"name": "Корень", "path": ""}]
+    if current_rel:
+        cum_path = []
+        for part in current_rel.split("/"):
+            cum_path.append(part)
+            breadcrumbs.append({"name": part, "path": "/".join(cum_path)})
+    return breadcrumbs
+
+
+def _strip_vault_prefix(entry_path: str) -> str:
+    """Убирает ведущий префикс /vault/ из пути Modal Volume."""
+    epath = str(entry_path or "").replace("\\", "/").lstrip("/")
+    if epath == "vault":
+        return ""
+    if epath.startswith("vault/"):
+        return epath[len("vault/"):]
+    return epath
+
+
+def _is_hidden_rel_path(rel_path: str) -> bool:
+    """Проверяет, содержит ли путь скрытые или служебные сегменты, начинающиеся с '.'."""
+    return any(part.startswith(".") for part in rel_path.split("/") if part)
+
+
 @api.get("/api/files")
-async def list_vault_files(path: str = "", sort: str = "modified", order: str = "desc"):
+async def list_vault_files(
+    request: Request,
+    path: str = "",
+    sort: str = "modified",
+    order: str = "desc",
+):
     """Отдаёт содержимое каталога хранилища с метаданными, сортировкой и отметками."""
+    sort_key = (sort or "modified").lower()
+    if sort_key not in {"name", "size", "modified"}:
+        sort_key = "modified"
+    reverse = (order or "desc").lower() != "asc"
+
+    remote_creds = _extract_remote_volume_headers(request)
+    if remote_creds is not None:
+        current_rel = _normalize_remote_rel(path)
+        remote_dir = f"/vault/{current_rel}" if current_rel else "/vault"
+        vol = await _open_remote_volume(remote_creds)
+        try:
+            entries = await vol.listdir.aio(remote_dir, recursive=True)
+        except FileNotFoundError:
+            if not current_rel:
+                entries = []
+            else:
+                raise HTTPException(status_code=404, detail="Каталог не найден.")
+        except Exception as exc:
+            if not current_rel and "not found" in str(exc).lower():
+                entries = []
+            else:
+                raise HTTPException(status_code=404, detail=f"Каталог не найден: {exc}")
+
+        folders = []
+        files = []
+        total_size = 0
+        sub_sizes: dict[str, int] = {}
+        sub_file_counts: dict[str, int] = {}
+        sub_direct_counts: dict[str, int] = {}
+        prefix_slash = f"{current_rel}/" if current_rel else ""
+
+        for entry in entries:
+            epath = _strip_vault_prefix(getattr(entry, "path", ""))
+            if not epath or epath == current_rel or _is_hidden_rel_path(epath):
+                continue
+            if prefix_slash:
+                if not epath.startswith(prefix_slash):
+                    continue
+                rel_from_cur = epath[len(prefix_slash):]
+            else:
+                rel_from_cur = epath
+
+            etype = getattr(entry.type, "value", entry.type)
+            if "/" in rel_from_cur:
+                top_name, rest = rel_from_cur.split("/", 1)
+                if etype == 1:
+                    sub_sizes[top_name] = sub_sizes.get(top_name, 0) + int(getattr(entry, "size", 0) or 0)
+                    sub_file_counts[top_name] = sub_file_counts.get(top_name, 0) + 1
+                if "/" not in rest:
+                    sub_direct_counts[top_name] = sub_direct_counts.get(top_name, 0) + 1
+                continue
+
+            name = rel_from_cur
+            mtime = int(getattr(entry, "mtime", 0) or 0)
+            if etype == 2:
+                folders.append({
+                    "name": name,
+                    "path": epath,
+                    "modified": mtime,
+                    "count": 0,
+                    "file_count": 0,
+                    "size": 0,
+                })
+            elif etype == 1:
+                size = int(getattr(entry, "size", 0) or 0)
+                total_size += size
+                files.append({
+                    "name": name,
+                    "path": epath,
+                    "size": size,
+                    "modified": mtime,
+                    "created": mtime,
+                    "ext": Path(name).suffix.lower(),
+                    "mime": guess_mime(name),
+                    "starred": False,
+                    "scope": None,
+                    "locked": False,
+                    "original_size": None,
+                })
+
+        for folder_item in folders:
+            fname = folder_item["name"]
+            folder_item["size"] = sub_sizes.get(fname, 0)
+            folder_item["file_count"] = sub_file_counts.get(fname, 0)
+            folder_item["count"] = sub_direct_counts.get(fname, 0)
+
+        folders.sort(key=lambda item: item["name"].lower())
+        if sort_key == "name":
+            files.sort(key=lambda item: item["name"].lower(), reverse=reverse)
+        elif sort_key == "size":
+            files.sort(key=lambda item: (item["size"], item["name"].lower()), reverse=reverse)
+        else:
+            files.sort(key=lambda item: (item["modified"], item["name"].lower()), reverse=reverse)
+
+        return {
+            "current_path": current_rel,
+            "breadcrumbs": _build_breadcrumbs(current_rel),
+            "folders": folders,
+            "files": files,
+            "total_size": total_size,
+            "count": len(files) + len(folders),
+        }
+
     await reload_volume()
 
     root = vault_root()
@@ -1203,11 +1579,6 @@ async def list_vault_files(path: str = "", sort: str = "modified", order: str = 
 
     if not target_dir.exists() or not target_dir.is_dir():
         raise HTTPException(status_code=404, detail="Каталог не найден.")
-
-    sort_key = (sort or "modified").lower()
-    if sort_key not in {"name", "size", "modified"}:
-        sort_key = "modified"
-    reverse = (order or "desc").lower() != "asc"
 
     def collect() -> dict:
         folders = []
@@ -1231,12 +1602,14 @@ async def list_vault_files(path: str = "", sort: str = "modified", order: str = 
                     if not x.name.startswith(".")
                     and str(x.relative_to(root)).replace("\\", "/") not in hidden
                 ])
+                folder_bytes, folder_files = dir_stats(entry, root=root, hidden=hidden)
                 folders.append({
                     "name": entry.name,
                     "path": rel,
                     "modified": int(stat.st_mtime),
                     "count": sub_count,
-                    "size": dir_size(entry),
+                    "file_count": folder_files,
+                    "size": folder_bytes,
                 })
             elif entry.is_file():
                 size = stat.st_size
@@ -1269,17 +1642,9 @@ async def list_vault_files(path: str = "", sort: str = "modified", order: str = 
             current_rel = ""
 
         # Хлебные крошки для удобной навигации
-        breadcrumbs = [{"name": "Корень", "path": ""}]
-        if current_rel:
-            parts = current_rel.split("/")
-            cum_path = []
-            for part in parts:
-                cum_path.append(part)
-                breadcrumbs.append({"name": part, "path": "/".join(cum_path)})
-
         return {
             "current_path": current_rel,
-            "breadcrumbs": breadcrumbs,
+            "breadcrumbs": _build_breadcrumbs(current_rel),
             "folders": folders,
             "files": files,
             "total_size": total_size,
@@ -1291,8 +1656,27 @@ async def list_vault_files(path: str = "", sort: str = "modified", order: str = 
 
 
 @api.get("/api/folders")
-async def list_all_folders():
+async def list_all_folders(request: Request):
     """Возвращает список всех папок в Modal Volume для быстрых селекторов и перемещения."""
+    remote_creds = _extract_remote_volume_headers(request)
+    if remote_creds is not None:
+        vol = await _open_remote_volume(remote_creds)
+        try:
+            entries = await vol.listdir.aio("/vault", recursive=True)
+        except Exception:
+            entries = []
+        dirs = []
+        for entry in entries:
+            etype = getattr(entry.type, "value", entry.type)
+            if etype != 2:
+                continue
+            epath = _strip_vault_prefix(getattr(entry, "path", ""))
+            if not epath or _is_hidden_rel_path(epath):
+                continue
+            dirs.append(epath)
+        dirs = sorted(set(dirs), key=str.lower)
+        return {"folders": dirs}
+
     await reload_volume()
     root = vault_root()
     root.mkdir(parents=True, exist_ok=True)
@@ -1312,9 +1696,145 @@ async def list_all_folders():
     return {"folders": all_dirs}
 
 
+@api.get("/api/sync/tree")
+async def list_sync_tree(request: Request, base: str = ""):
+    """Возвращает плоский индекс всех папок и файлов внутри base за один запрос."""
+    remote_creds = _extract_remote_volume_headers(request)
+    if remote_creds is not None:
+        current_rel = _normalize_remote_rel(base)
+        remote_dir = f"/vault/{current_rel}" if current_rel else "/vault"
+        vol = await _open_remote_volume(remote_creds)
+        try:
+            entries = await vol.listdir.aio(remote_dir, recursive=True)
+        except FileNotFoundError:
+            return {"folders": [], "files": []}
+        except Exception as exc:
+            if "not found" in str(exc).lower():
+                return {"folders": [], "files": []}
+            raise HTTPException(status_code=500, detail=f"Ошибка чтения дерева каталогов: {exc}")
+
+        folders = []
+        files = []
+        for entry in entries:
+            epath = _strip_vault_prefix(getattr(entry, "path", ""))
+            if not epath or epath == current_rel or _is_hidden_rel_path(epath):
+                continue
+            name = epath.rsplit("/", 1)[-1]
+            etype = getattr(entry.type, "value", entry.type)
+            mtime = int(getattr(entry, "mtime", 0) or 0)
+            if etype == 2:
+                folders.append({
+                    "name": name,
+                    "path": epath,
+                    "modified": mtime,
+                })
+            elif etype == 1:
+                files.append({
+                    "name": name,
+                    "path": epath,
+                    "size": int(getattr(entry, "size", 0) or 0),
+                    "modified": mtime,
+                    "scope": "master",
+                    "locked": False,
+                })
+        return {"folders": folders, "files": files}
+
+    await reload_volume()
+    root = vault_root()
+    root.mkdir(parents=True, exist_ok=True)
+    target_dir = resolve_vault_path(base, allow_root=True)
+    if not target_dir.exists() or not target_dir.is_dir():
+        return {"folders": [], "files": []}
+
+    def collect() -> dict:
+        ensure_legacy_scan()
+        hidden = legacy_paths()
+        folders = []
+        files = []
+        for dirpath, dirnames, filenames in os.walk(target_dir):
+            cur_p = Path(dirpath)
+            valid_dirs = []
+            for d in dirnames:
+                if d.startswith("."):
+                    continue
+                dp = cur_p / d
+                rel = str(dp.relative_to(root)).replace("\\", "/")
+                if rel in hidden:
+                    continue
+                valid_dirs.append(d)
+                try:
+                    mtime = int(dp.stat().st_mtime)
+                except OSError:
+                    mtime = 0
+                folders.append({
+                    "name": d,
+                    "path": rel,
+                    "modified": mtime,
+                })
+            dirnames[:] = valid_dirs
+
+            for fn in filenames:
+                if fn.startswith("."):
+                    continue
+                fp = cur_p / fn
+                rel = str(fp.relative_to(root)).replace("\\", "/")
+                if rel in hidden:
+                    continue
+                try:
+                    st = fp.stat()
+                except OSError:
+                    continue
+                meta = read_container_meta(fp)
+                scope = (meta.get("scope") or "master") if meta else "master"
+                files.append({
+                    "name": fn,
+                    "path": rel,
+                    "size": int(st.st_size),
+                    "modified": int(st.st_mtime),
+                    "scope": scope,
+                    "locked": bool(meta and meta.get("scope") == "file"),
+                })
+        return {"folders": folders, "files": files}
+
+    return await run_in_threadpool(collect)
+
+
 @api.get("/api/folders/tree")
-async def list_folder_tree():
+async def list_folder_tree(request: Request):
     """Возвращает дерево папок хранилища для боковой панели навигации."""
+    remote_creds = _extract_remote_volume_headers(request)
+    if remote_creds is not None:
+        vol = await _open_remote_volume(remote_creds)
+        try:
+            entries = await vol.listdir.aio("/vault", recursive=True)
+        except Exception:
+            entries = []
+        dir_paths: set[str] = set()
+        for entry in entries:
+            etype = getattr(entry.type, "value", entry.type)
+            if etype != 2:
+                continue
+            epath = _strip_vault_prefix(getattr(entry, "path", ""))
+            if epath and not _is_hidden_rel_path(epath):
+                dir_paths.add(epath)
+
+        children_map: dict[str, list[str]] = {}
+        for dp in sorted(dir_paths, key=str.lower):
+            parent = dp.rsplit("/", 1)[0] if "/" in dp else ""
+            children_map.setdefault(parent, []).append(dp)
+
+        def build_remote(parent: str) -> list[dict]:
+            nodes = []
+            for dp in sorted(children_map.get(parent, []), key=str.lower):
+                nodes.append({
+                    "name": dp.rsplit("/", 1)[-1],
+                    "path": dp,
+                    "children": build_remote(dp),
+                })
+            return nodes
+
+        return {"tree": build_remote("")}
+
     await reload_volume()
     root = vault_root()
     root.mkdir(parents=True, exist_ok=True)
@@ -1344,8 +1864,7 @@ async def list_folder_tree():
 
 
 @api.post("/api/folders")
-async def create_folder(req: FolderCreateRequest):
-    root = vault_root()
+async def create_folder(request: Request, req: FolderCreateRequest):
     raw_name = (req.name or "").strip().replace("\\", "/")
     raw_parts = [p for p in raw_name.split("/") if p]
     if not raw_parts:
@@ -1355,6 +1874,22 @@ async def create_folder(req: FolderCreateRequest):
     parts = [sanitize_filename(p) for p in raw_parts]
     if not parts:
         raise HTTPException(status_code=400, detail="Недопустимое имя папки.")
+
+    remote_creds = _extract_remote_volume_headers(request)
+    if remote_creds is not None:
+        parent_rel = _normalize_remote_rel(req.path or "")
+        rel_path = "/".join([p for p in [parent_rel, *parts] if p])
+        vol = await _open_remote_volume(remote_creds)
+        async with vol.batch_upload.aio(force=True) as batch:
+            batch.put_file(io.BytesIO(b""), f"/vault/{rel_path}/.modalcloud_dir")
+        return {
+            "ok": True,
+            "name": parts[-1],
+            "path": rel_path,
+            "message": f"Папка '{parts[-1]}' успешно создана в Modal Volume.",
+        }
+
+    root = vault_root()
 
     parent = resolve_vault_path(req.path or "", allow_root=True)
     if not parent.exists():
@@ -1763,7 +2298,41 @@ async def abort_chunked_upload(
 
 
 @api.get("/api/download/{filename:path}")
-async def download_encrypted_file(filename: str):
+async def download_encrypted_file(filename: str, request: Request):
+    remote_creds = _extract_remote_volume_headers(request)
+    if remote_creds is not None:
+        rel_path = _normalize_remote_rel(filename)
+        if not rel_path or _is_hidden_rel_path(rel_path):
+            raise HTTPException(status_code=400, detail="Некорректное имя файла.")
+        vol = await _open_remote_volume(remote_creds)
+        remote_file = f"/vault/{rel_path}"
+        stream_iter = vol.read_file.aio(remote_file).__aiter__()
+        try:
+            first_chunk = await stream_iter.__anext__()
+        except StopAsyncIteration:
+            return Response(
+                content=b"",
+                media_type="application/octet-stream",
+                headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(Path(rel_path).name)}"},
+            )
+        except FileNotFoundError:
+            raise HTTPException(status_code=404, detail="Файл не найден в хранилище.")
+        except Exception as exc:
+            if "not found" in str(exc).lower() or "notfound" in type(exc).__name__.lower():
+                raise HTTPException(status_code=404, detail="Файл не найден в хранилище.")
+            raise HTTPException(status_code=502, detail=f"Ошибка чтения удалённого хранилища: {exc}")
+
+        async def _stream_remote():
+            yield first_chunk
+            async for chunk in stream_iter:
+                yield chunk
+
+        return StreamingResponse(
+            _stream_remote(),
+            media_type="application/octet-stream",
+            headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(Path(rel_path).name)}"},
+        )
+
     await reload_volume()
     target = vault_path(filename)
     if not target.is_file():
@@ -1777,7 +2346,24 @@ async def download_encrypted_file(filename: str):
 
 
 @api.delete("/api/files/{filename:path}")
-async def delete_vault_file(filename: str):
+async def delete_vault_file(filename: str, request: Request):
+    remote_creds = _extract_remote_volume_headers(request)
+    if remote_creds is not None:
+        rel_path = _normalize_remote_rel(filename)
+        if not rel_path or _is_hidden_rel_path(rel_path):
+            raise HTTPException(status_code=400, detail="Некорректное имя файла.")
+        vol = await _open_remote_volume(remote_creds)
+        try:
+            await vol.remove_file.aio(f"/vault/{rel_path}", recursive=False)
+        except FileNotFoundError:
+            raise HTTPException(status_code=404, detail="Файл не найден.")
+        except Exception as exc:
+            if "not found" in str(exc).lower() or "notfound" in type(exc).__name__.lower():
+                raise HTTPException(status_code=404, detail="Файл не найден.")
+            raise HTTPException(status_code=502, detail=f"Ошибка удаления из удалённого хранилища: {exc}")
+        fname = Path(rel_path).name
+        return {"ok": True, "message": f"Файл {fname} удалён из Modal Volume."}
+
     target = vault_path(filename)
     if not target.is_file():
         raise HTTPException(status_code=404, detail="Файл не найден.")
@@ -2502,6 +3088,2723 @@ async def bundle_files(paths: str = Query(...), name: Optional[str] = Query(None
     )
 
 
+# ================= Прямой перенос Google Drive <-> Modal =================
+
+GDRIVE_JOBS_MAX = 100
+REMOTE_FLUSH_FILES = 300
+REMOTE_FLUSH_BYTES = 512 * 1024 * 1024
+REMOTE_FLUSH_INTERVAL_SEC = 45.0
+REMOTE_STAGE_BACKPRESSURE_BYTES = 2 * 1024 * 1024 * 1024
+
+MODAL_XFER_CONCURRENCY = 48
+MODAL_XFER_LARGE_FILE_CONCURRENCY = 8
+MODAL_XFER_LARGE_FILE_THRESHOLD = 64 * 1024 * 1024  # 64 МБ
+MODAL_XFER_UPLOAD_CONCURRENCY = 2
+MODAL_XFER_DELETE_CONCURRENCY = 16
+MODAL_XFER_BATCH_FILES = 1000
+MODAL_XFER_BATCH_BYTES = 1024 * 1024 * 1024  # 1 ГБ
+MODAL_XFER_STAGE_BACKPRESSURE_BYTES = 3 * 1024 * 1024 * 1024
+MODAL_XFER_LOCAL_COMMIT_FILES = 1000
+MODAL_XFER_LOCAL_COMMIT_BYTES = 4 * 1024 * 1024 * 1024  # 4 ГБ
+MODAL_XFER_LOCAL_COMMIT_INTERVAL_SEC = 120.0
+_gdrive_jobs: dict[str, dict] = {}
+_gdrive_tasks: dict[str, asyncio.Task] = {}
+
+
+def _gdrive_http_client_factory() -> httpx.AsyncClient:
+    """Создаёт HTTP-клиент для прямого обмена с Google Drive (переопределяется в тестах).
+
+    Используем HTTP/1.1 (http2=False): Google Drive alt=media при HTTP/2 мультиплексирует
+    все параллельные потоки и Range-чанки в один TCP-сокет (подверженный per-connection pacing
+    и узкому flow-control окну pure-Python h2). На HTTP/1.1 пул открывает независимые
+    TCP-соединения под каждый параллельный поток.
+    """
+    return httpx.AsyncClient(
+        timeout=httpx.Timeout(connect=20.0, read=60.0, write=120.0, pool=60.0),
+        limits=httpx.Limits(max_connections=128, max_keepalive_connections=64),
+        http2=False,
+        follow_redirects=True,
+    )
+
+
+class GDriveImportRequest(BaseModel):
+    mode: str  # "oauth" | "public"
+    file_id: Optional[str] = None
+    url: Optional[str] = None
+    access_token: Optional[str] = None
+    refresh_token: Optional[str] = None
+    client_id: Optional[str] = None
+    client_secret: Optional[str] = None
+    target_folder: Optional[str] = ""
+    custom_name: Optional[str] = None
+    expected_total_bytes: Optional[int] = None
+    key_b64: str
+    salt_b64: str
+    iterations: int = 600_000
+    target_modal_token_id: Optional[str] = None
+    target_modal_token_secret: Optional[str] = None
+    target_modal_volume_name: Optional[str] = None
+    target_modal_environment: Optional[str] = None
+
+
+class GDriveExportRequest(BaseModel):
+    path: str
+    access_token: str
+    refresh_token: Optional[str] = None
+    client_id: Optional[str] = None
+    client_secret: Optional[str] = None
+    drive_folder_id: Optional[str] = None
+    custom_name: Optional[str] = None
+    key_b64: str
+
+
+class GDriveExportBatchRequest(BaseModel):
+    folders: List[str] = []
+    files: List[str] = []
+    password: Optional[str] = None
+    file_password: Optional[str] = None
+    access_token: str
+    refresh_token: Optional[str] = None
+    client_id: Optional[str] = None
+    client_secret: Optional[str] = None
+    drive_folder_id: Optional[str] = None
+
+
+class GDriveTransferItem(BaseModel):
+    file_id: str
+    name: Optional[str] = None
+    is_folder: bool = False
+    mime_type: Optional[str] = None
+    size: Optional[int] = None
+
+
+class GDriveToGDriveRequest(BaseModel):
+    items: List[GDriveTransferItem] = []
+    src_access_token: str
+    src_refresh_token: Optional[str] = None
+    src_client_id: Optional[str] = None
+    src_client_secret: Optional[str] = None
+    src_email: Optional[str] = None
+    dst_access_token: str
+    dst_refresh_token: Optional[str] = None
+    dst_client_id: Optional[str] = None
+    dst_client_secret: Optional[str] = None
+    dst_email: Optional[str] = None
+    dst_folder_id: Optional[str] = None
+
+
+class ModalTransferItem(BaseModel):
+    source_path: str
+    rel_path: Optional[str] = None
+    size: Optional[int] = None
+
+
+class ModalTransferRequest(BaseModel):
+    source_url: str
+    source_auth_key_b64: str
+    source_auth_label: str = "modalcloud-auth-v2"
+    items: List[ModalTransferItem]
+    source_folders: Optional[List[str]] = None
+    target_folder: Optional[str] = ""
+    delete_source: bool = False
+    skip_existing: bool = False
+    source_remote_headers: Optional[dict[str, str]] = None
+    source_password: Optional[str] = None
+    target_key_b64: Optional[str] = None
+    target_salt_b64: Optional[str] = None
+    target_iterations: int = 600_000
+    target_modal_token_id: Optional[str] = None
+    target_modal_token_secret: Optional[str] = None
+    target_modal_volume_name: Optional[str] = None
+    target_modal_environment: Optional[str] = None
+
+
+_FINISHED_GDRIVE_JOB_STATUSES = frozenset({"done", "error", "cancelled"})
+
+
+def _mark_job_started(job: dict) -> int:
+    """Фиксирует переход задачи в статус running и время начала."""
+    now = int(time.time())
+    job["status"] = "running"
+    if not job.get("started_at"):
+        job["started_at"] = now
+    job["updated_at"] = now
+    return now
+
+
+def _mark_job_finished(job: dict, status: str) -> int:
+    """Фиксирует завершение задачи и время окончания."""
+    now = int(time.time())
+    job["status"] = status
+    if not job.get("finished_at"):
+        job["finished_at"] = now
+    job["updated_at"] = now
+    return now
+
+
+class GDriveJobsClearRequest(BaseModel):
+    statuses: Optional[List[str]] = None
+
+
+def _decode_b64_exact(value: str, expected_len: int, field_name: str) -> bytes:
+    try:
+        raw = base64.b64decode(value or "", validate=True)
+    except Exception:
+        raise HTTPException(status_code=400, detail=f"Поле '{field_name}' содержит некорректные base64-данные.")
+    if len(raw) != expected_len:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Поле '{field_name}' должно иметь длину {expected_len} байт.",
+        )
+    return raw
+
+
+def _make_gdrive_speed_tracker() -> Callable[[int], int]:
+    """Возвращает callback, вычисляющий сглаженную скорость передачи (байт/сек)."""
+    now0 = time.monotonic()
+    state = {"ts": now0, "active_ts": now0, "bytes": 0, "bps": 0.0}
+
+    def _update(transferred: int) -> int:
+        now = time.monotonic()
+        if transferred < state["bytes"]:
+            state["bytes"] = transferred
+            state["ts"] = now
+            state["active_ts"] = now
+            return int(state["bps"])
+        dt = now - state["ts"]
+        delta = transferred - state["bytes"]
+        if dt >= 0.8:
+            if delta > 0:
+                inst = delta / dt
+                prev = state["bps"]
+                state["bps"] = inst if prev <= 0 else (0.4 * inst + 0.6 * prev)
+                state["active_ts"] = now
+                state["bytes"] = transferred
+            elif (now - state["active_ts"]) >= 2.0:
+                idle_sec = now - state["active_ts"]
+                if idle_sec >= 8.0:
+                    state["bps"] = 0.0
+                else:
+                    state["bps"] *= 0.4 ** max(1.0, dt / 1.5)
+                    if state["bps"] < 512.0:
+                        state["bps"] = 0.0
+            state["ts"] = now
+        return int(state["bps"])
+
+    return _update
+
+
+def _is_modal_container() -> bool:
+    """Возвращает True, если код выполняется внутри реального контейнера Modal."""
+    return bool(os.environ.get("MODAL_TASK_ID") or os.environ.get("MODAL_IS_REMOTE") == "1")
+
+
+def _register_gdrive_job(job: dict) -> None:
+    _gdrive_jobs[job["id"]] = job
+    if len(_gdrive_jobs) > GDRIVE_JOBS_MAX:
+        # Сначала удаляем самые старые завершённые задачи
+        ordered = sorted(_gdrive_jobs.values(), key=lambda item: item["created_at"])
+        for candidate in ordered:
+            if len(_gdrive_jobs) <= GDRIVE_JOBS_MAX:
+                break
+            if candidate["status"] in ("done", "error", "cancelled"):
+                _gdrive_jobs.pop(candidate["id"], None)
+                _gdrive_tasks.pop(candidate["id"], None)
+
+
+async def _save_gdrive_job(job: dict) -> None:
+    """Сохраняет состояние задачи в память и (в облаке Modal) в общий modal.Dict."""
+    _register_gdrive_job(job)
+    if not _is_modal_container():
+        return
+    try:
+        await gdrive_jobs_dict.put.aio(job["id"], dict(job))
+    except Exception as exc:
+        print(f"GDrive job dict put error ({job.get('id')}): {exc!r}")
+
+
+async def _prune_remote_gdrive_jobs() -> None:
+    """Удаляет старые завершённые задачи из modal.Dict, если их больше GDRIVE_JOBS_MAX."""
+    if not _is_modal_container():
+        return
+    try:
+        items: list[tuple[str, dict]] = []
+        async for key, val in gdrive_jobs_dict.items.aio():
+            if isinstance(key, str) and not key.startswith("cancel:") and isinstance(val, dict):
+                items.append((key, val))
+        if len(items) <= GDRIVE_JOBS_MAX:
+            return
+        items.sort(key=lambda pair: int(pair[1].get("created_at") or 0))
+        excess = len(items) - GDRIVE_JOBS_MAX
+        for key, val in items:
+            if excess <= 0:
+                break
+            if val.get("status") in ("done", "error", "cancelled"):
+                await gdrive_jobs_dict.pop.aio(key, None)
+                await gdrive_jobs_dict.pop.aio(f"cancel:{key}", None)
+                excess -= 1
+    except Exception as exc:
+        print(f"GDrive job dict prune error: {exc!r}")
+
+
+async def _load_gdrive_job(job_id: str) -> Optional[dict]:
+    """Читает задачу из modal.Dict (в облаке) или из локального словаря."""
+    if _is_modal_container():
+        try:
+            remote_job = await gdrive_jobs_dict.get.aio(job_id)
+            if isinstance(remote_job, dict):
+                _gdrive_jobs[job_id] = remote_job
+                return remote_job
+        except Exception as exc:
+            print(f"GDrive job dict get error ({job_id}): {exc!r}")
+    return _gdrive_jobs.get(job_id)
+
+
+async def _list_gdrive_jobs() -> list[dict]:
+    """Возвращает список последних задач прямого переноса."""
+    if _is_modal_container():
+        try:
+            jobs: list[dict] = []
+            async for key, val in gdrive_jobs_dict.items.aio():
+                if isinstance(key, str) and not key.startswith("cancel:") and isinstance(val, dict):
+                    jobs.append(val)
+            jobs.sort(key=lambda item: (int(item.get("created_at") or 0), str(item.get("id") or "")), reverse=True)
+            return jobs[:GDRIVE_JOBS_MAX]
+        except Exception as exc:
+            print(f"GDrive job dict list error: {exc!r}")
+    jobs = sorted(
+        _gdrive_jobs.values(),
+        key=lambda item: (int(item.get("created_at") or 0), str(item.get("id") or "")),
+        reverse=True,
+    )
+    return jobs[:GDRIVE_JOBS_MAX]
+
+
+async def _delete_gdrive_job(job_id: str) -> None:
+    """Удаляет завершённую/ошибочную/остановленную задачу из памяти и modal.Dict."""
+    _gdrive_jobs.pop(job_id, None)
+    _gdrive_tasks.pop(job_id, None)
+    if _is_modal_container():
+        try:
+            await gdrive_jobs_dict.pop.aio(job_id, None)
+            await gdrive_jobs_dict.pop.aio(f"cancel:{job_id}", None)
+        except Exception as exc:
+            print(f"GDrive job dict delete error ({job_id}): {exc!r}")
+
+
+async def _clear_gdrive_jobs(statuses: set[str]) -> int:
+    """Удаляет из истории все задачи с указанными статусами."""
+    local_ids = [
+        jid
+        for jid, item in list(_gdrive_jobs.items())
+        if isinstance(item, dict) and item.get("status") in statuses
+    ]
+    for jid in local_ids:
+        _gdrive_jobs.pop(jid, None)
+        _gdrive_tasks.pop(jid, None)
+
+    deleted_ids = set(local_ids)
+    if _is_modal_container():
+        try:
+            remote_ids: list[str] = []
+            async for key, val in gdrive_jobs_dict.items.aio():
+                if (
+                    isinstance(key, str)
+                    and not key.startswith("cancel:")
+                    and isinstance(val, dict)
+                    and val.get("status") in statuses
+                ):
+                    remote_ids.append(key)
+            for key in remote_ids:
+                await gdrive_jobs_dict.pop.aio(key, None)
+                await gdrive_jobs_dict.pop.aio(f"cancel:{key}", None)
+                deleted_ids.add(key)
+        except Exception as exc:
+            print(f"GDrive job dict clear error: {exc!r}")
+    return len(deleted_ids)
+
+
+async def _is_gdrive_job_cancelled(job_id: str) -> bool:
+    """Проверяет флаг отмены задачи в modal.Dict или локальном состоянии."""
+    if _is_modal_container():
+        try:
+            if await gdrive_jobs_dict.get.aio(f"cancel:{job_id}"):
+                return True
+        except Exception:
+            pass
+    local_job = _gdrive_jobs.get(job_id)
+    return bool(local_job and local_job.get("status") == "cancelled")
+
+
+async def _run_with_job_sync(job: dict, work_coro) -> None:
+    """Выполняет корутину задачи, периодически синхронизируя прогресс и проверяя отмену."""
+    job_id = job["id"]
+    if _is_modal_container():
+        existing = await _load_gdrive_job(job_id)
+        if isinstance(existing, dict) and existing.get("call_id") and not job.get("call_id"):
+            job["call_id"] = existing["call_id"]
+        if await _is_gdrive_job_cancelled(job_id):
+            job["speed_bps"] = 0
+            job["error"] = "Операция остановлена пользователем."
+            _mark_job_finished(job, "cancelled")
+            await _save_gdrive_job(job)
+            return
+
+    work_task = asyncio.create_task(work_coro)
+    if not _is_modal_container():
+        _gdrive_tasks[job_id] = work_task
+
+    async def _sync_loop() -> None:
+        last_snapshot = (job.get("status"), job.get("transferred_bytes"), job.get("speed_bps"), job.get("updated_at"))
+        last_bytes = job.get("transferred_bytes")
+        last_bytes_ts = time.monotonic()
+        while not work_task.done():
+            await asyncio.sleep(1.5)
+            if work_task.done():
+                break
+            if await _is_gdrive_job_cancelled(job_id):
+                work_task.cancel()
+                break
+            now_m = time.monotonic()
+            cur_bytes = job.get("transferred_bytes")
+            if cur_bytes != last_bytes:
+                last_bytes = cur_bytes
+                last_bytes_ts = now_m
+            elif (now_m - last_bytes_ts) >= 4.0 and int(job.get("speed_bps") or 0) > 0:
+                cur_bps = int(job.get("speed_bps") or 0)
+                job["speed_bps"] = 0 if cur_bps < 512 else int(cur_bps * 0.4)
+            snap = (job.get("status"), job.get("transferred_bytes"), job.get("speed_bps"), job.get("updated_at"))
+            if snap != last_snapshot:
+                await _save_gdrive_job(job)
+                last_snapshot = snap
+
+    sync_task = asyncio.create_task(_sync_loop()) if _is_modal_container() else None
+    try:
+        await work_task
+    finally:
+        if sync_task is not None and not sync_task.done():
+            sync_task.cancel()
+            await asyncio.gather(sync_task, return_exceptions=True)
+        await _save_gdrive_job(job)
+        if _is_modal_container():
+            await _prune_remote_gdrive_jobs()
+
+
+@api.get("/api/gdrive/config")
+async def gdrive_config():
+    """Возвращает публичный Google OAuth Client ID, если он настроен в окружении."""
+    client_id = os.environ.get("GOOGLE_CLIENT_ID", "").strip()
+    return {"client_id": client_id, "configured": bool(client_id)}
+
+
+async def _read_remote_container_header(
+    remote_creds: tuple[str, str, str, Optional[str]],
+    rel_path: str,
+) -> dict:
+    """Читает JSON-заголовок контейнера из удалённого Modal Volume без скачивания всего файла."""
+    clean_rel = _normalize_remote_rel(rel_path)
+    if not clean_rel:
+        raise HTTPException(status_code=400, detail="Укажите путь к файлу контейнера.")
+    vol = await _open_remote_volume(remote_creds)
+    remote_file = f"/vault/{clean_rel}"
+    buf = bytearray()
+    max_v1_bytes = 64 * 1024 * 1024
+    stream = vol.read_file.aio(remote_file)
+    try:
+        async for chunk in stream:
+            buf.extend(chunk)
+            nl_idx = buf.find(b"\n")
+            if nl_idx != -1 and nl_idx < 256 * 1024:
+                try:
+                    parsed = gdrive_bridge.parse_container_header_first_line(bytes(buf[: nl_idx + 1]))
+                except ValueError as exc:
+                    raise HTTPException(status_code=400, detail=str(exc))
+                if parsed is not None:
+                    return parsed
+            if len(buf) > max_v1_bytes:
+                raise HTTPException(status_code=400, detail="Файл не является корректным контейнером ModalCloud.")
+    except HTTPException:
+        raise
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="Файл контейнера не найден.")
+    except Exception as exc:
+        if "not found" in str(exc).lower() or "no such file" in str(exc).lower():
+            raise HTTPException(status_code=404, detail="Файл контейнера не найден.")
+        raise HTTPException(status_code=500, detail=f"Ошибка чтения контейнера: {exc}")
+    finally:
+        aclose = getattr(stream, "aclose", None)
+        if callable(aclose):
+            try:
+                await aclose()
+            except Exception:
+                pass
+
+    if not buf:
+        raise HTTPException(status_code=404, detail="Файл контейнера не найден.")
+    try:
+        envelope = json.loads(buf.decode("utf-8"))
+        return gdrive_bridge.validate_container_header_dict(envelope)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception:
+        raise HTTPException(status_code=400, detail="Файл не является корректным контейнером ModalCloud.")
+
+
+@api.get("/api/gdrive/container-header")
+async def gdrive_container_header(request: Request, path: str = Query(...)):
+    """Возвращает JSON-заголовок контейнера (salt, iterations, scope, originalName) без шифротекста."""
+    remote_creds = _extract_remote_volume_headers(request)
+    if remote_creds is not None:
+        return await _read_remote_container_header(remote_creds, path)
+
+    await reload_volume()
+    target = resolve_vault_path(path, allow_root=False)
+    if not target.is_file():
+        raise HTTPException(status_code=404, detail="Файл контейнера не найден.")
+    try:
+        header = await run_in_threadpool(gdrive_bridge.read_container_header, target)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return header
+
+
+@api.post("/api/gdrive/import")
+async def gdrive_start_import(req: GDriveImportRequest, request: Request):
+    """Запускает прямой сервер-серверный перенос Google Drive -> Modal Volume."""
+    mode = (req.mode or "").strip().lower()
+    if mode not in ("oauth", "public"):
+        raise HTTPException(status_code=400, detail="Режим импорта должен быть 'oauth' или 'public'.")
+
+    key_bytes = _decode_b64_exact(req.key_b64, 32, "key_b64")
+    _decode_b64_exact(req.salt_b64, 16, "salt_b64")
+    if not (100_000 <= req.iterations <= 2_000_000):
+        raise HTTPException(status_code=400, detail="Недопустимое число итераций PBKDF2.")
+
+    if mode == "oauth":
+        if not (req.file_id or "").strip():
+            raise HTTPException(status_code=400, detail="Не указан file_id для импорта из Google Drive.")
+        if not (req.access_token or "").strip():
+            raise HTTPException(status_code=400, detail="Не указан OAuth-токен Google Drive.")
+    else:
+        if not (req.url or "").strip():
+            raise HTTPException(status_code=400, detail="Укажите публичную ссылку или ID файла Google Drive.")
+        try:
+            gdrive_bridge.extract_gdrive_file_id(req.url)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    target_folder_rel = req.target_folder or ""
+    resolve_vault_path(target_folder_rel, allow_root=True)
+
+    req_tid = (req.target_modal_token_id or "").strip()
+    req_tsec = (req.target_modal_token_secret or "").strip()
+    if bool(req_tid) != bool(req_tsec):
+        raise HTTPException(
+            status_code=400,
+            detail="Для записи в удалённый Volume передайте оба параметра: target_modal_token_id и target_modal_token_secret.",
+        )
+
+    remote_creds: Optional[tuple[str, str, str, Optional[str]]] = None
+    if req_tid and req_tsec:
+        remote_creds = (
+            req_tid,
+            req_tsec,
+            (req.target_modal_volume_name or "modalcloud-vault-volume").strip() or "modalcloud-vault-volume",
+            (req.target_modal_environment or "").strip() or None,
+        )
+    else:
+        remote_creds = _extract_remote_volume_headers(request)
+
+    if remote_creds is not None:
+        remote_auth = getattr(request.state, "remote_auth_state", None)
+        if remote_auth is None:
+            remote_auth = await _load_remote_volume_auth(*remote_creds)
+        epoch = remote_auth.get("key_id") if isinstance(remote_auth, dict) else None
+    else:
+        epoch = get_auth_state().get("key_id")
+
+    job_id = secrets.token_hex(8)
+    now = int(time.time())
+    display_name = (req.custom_name or req.file_id or req.url or "Google Drive").strip()[:120]
+    job = {
+        "id": job_id,
+        "direction": "import",
+        "mode": mode,
+        "status": "queued",
+        "name": display_name,
+        "vault_path": "",
+        "transferred_bytes": 0,
+        "skipped_bytes": 0,
+        "downloaded_bytes": 0,
+        "remaining_bytes": req.expected_total_bytes if (req.expected_total_bytes and req.expected_total_bytes > 0) else None,
+        "total_bytes": req.expected_total_bytes if (req.expected_total_bytes and req.expected_total_bytes > 0) else None,
+        "speed_bps": 0,
+        "error": None,
+        "warning": None,
+        "files_failed": 0,
+        "failed_files": [],
+        "drive_file_id": req.file_id,
+        "web_view_link": None,
+        "created_at": now,
+        "started_at": None,
+        "finished_at": None,
+        "updated_at": now,
+    }
+    await _save_gdrive_job(job)
+
+    payload = {
+        "job": dict(job),
+        "mode": mode,
+        "file_id": (req.file_id or "").strip(),
+        "url_str": (req.url or "").strip(),
+        "access_token": (req.access_token or "").strip(),
+        "refresh_token": req.refresh_token,
+        "client_id": req.client_id,
+        "client_secret": req.client_secret,
+        "target_folder_rel": target_folder_rel,
+        "custom_name": req.custom_name,
+        "key_bytes": key_bytes,
+        "salt_b64": req.salt_b64,
+        "iterations": req.iterations,
+        "epoch": epoch,
+        "remote_creds": remote_creds,
+    }
+    key_bytes = b""
+
+    if _is_modal_container():
+        call = await gdrive_import_worker.spawn.aio(payload)
+        job["call_id"] = call.object_id
+        await _save_gdrive_job(job)
+    else:
+        asyncio.create_task(_execute_gdrive_import(payload))
+    return {"ok": True, "job_id": job_id}
+
+
+async def _execute_gdrive_import(payload: dict) -> None:
+    """Выполняет перенос Google Drive -> Modal Volume (в воркере Modal или локально)."""
+    job: dict = payload["job"]
+    job_id: str = job["id"]
+    mode: str = payload["mode"]
+    file_id: str = payload["file_id"]
+    url_str: str = payload["url_str"]
+    access_token: str = payload["access_token"]
+    target_folder_rel: str = payload["target_folder_rel"]
+    custom_name: Optional[str] = payload["custom_name"]
+    key_bytes: bytes = payload["key_bytes"]
+    salt_b64: str = payload["salt_b64"]
+    iterations: int = payload["iterations"]
+    epoch = payload["epoch"]
+    remote_creds = payload["remote_creds"]
+
+    token_manager = gdrive_bridge.GDriveTokenManager(
+        access_token=access_token,
+        refresh_token=payload.get("refresh_token"),
+        client_id=payload.get("client_id"),
+        client_secret=payload.get("client_secret"),
+    )
+
+    async def _run_import() -> None:
+        nonlocal key_bytes, access_token, remote_creds
+        _mark_job_started(job)
+        await _save_gdrive_job(job)
+
+        speed_tracker = _make_gdrive_speed_tracker()
+
+        def _on_progress_detail(transferred: int, total: Optional[int], skipped: int) -> None:
+            downloaded = max(0, transferred - skipped)
+            job["transferred_bytes"] = transferred
+            job["skipped_bytes"] = skipped
+            job["downloaded_bytes"] = downloaded
+            if total is not None and (job.get("total_bytes") is None or total >= int(job["total_bytes"])):
+                job["total_bytes"] = total
+            eff_total = job.get("total_bytes")
+            if eff_total is not None and int(eff_total) > 0:
+                job["remaining_bytes"] = max(0, int(eff_total) - transferred)
+            else:
+                job["remaining_bytes"] = None
+            job["speed_bps"] = speed_tracker(downloaded)
+            job["updated_at"] = int(time.time())
+
+        def _on_progress(transferred: int, total: Optional[int]) -> None:
+            _on_progress_detail(transferred, total, int(job.get("skipped_bytes") or 0))
+
+        last_commit_ts = time.monotonic()
+        uncommitted_files = 0
+        uncommitted_bytes = 0
+        bg_commit_task: Optional[asyncio.Task] = None
+        bg_remote_flush_task: Optional[asyncio.Task] = None
+
+        is_remote = remote_creds is not None
+        staging_root: Optional[Path] = None
+        staging_vault: Optional[Path] = None
+        target_vol = None
+        pending_remote_files: list[Path] = []
+        remote_upload_lock = asyncio.Lock()
+
+        if is_remote:
+            r_tid, r_tsec, r_vol, r_env = remote_creds  # type: ignore[misc]
+            staging_root = Path(tempfile.mkdtemp(prefix=f"gdrive_remote_{job_id}_"))
+            staging_vault = staging_root / "vault"
+            staging_vault.mkdir(parents=True, exist_ok=True)
+            target_client = await modal.Client.from_credentials.aio(r_tid, r_tsec)
+            target_vol = modal.Volume.from_name(
+                r_vol,
+                environment_name=r_env,
+                client=target_client,
+                create_if_missing=True,
+            )
+
+        async def _flush_remote_staging(*, include_all: bool = False) -> None:
+            if not is_remote or target_vol is None or staging_vault is None:
+                return
+            async with remote_upload_lock:
+                if include_all:
+                    seen = set(pending_remote_files)
+                    for p in staging_vault.rglob("*"):
+                        if p.is_file() and not p.name.endswith(".tmp") and p not in seen:
+                            pending_remote_files.append(p)
+                            seen.add(p)
+                files_to_upload = [p for p in pending_remote_files if p.is_file()]
+                pending_remote_files.clear()
+                if not files_to_upload:
+                    return
+                try:
+                    async with target_vol.batch_upload.aio(force=True) as batch:
+                        for fpath in files_to_upload:
+                            rel = fpath.relative_to(staging_vault).as_posix()
+                            batch.put_file(fpath, f"/vault/{rel}")
+                except Exception:
+                    still_existing = [p for p in files_to_upload if p.is_file()]
+                    if still_existing:
+                        pending_remote_files[:0] = still_existing
+                    raise
+                for fpath in files_to_upload:
+                    try:
+                        fpath.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+
+        async def _drain_remote_staging_on_exit() -> None:
+            nonlocal bg_remote_flush_task
+            try:
+                if bg_remote_flush_task is not None:
+                    await bg_remote_flush_task
+                    bg_remote_flush_task = None
+                await _flush_remote_staging(include_all=False)
+            except Exception as flush_exc:
+                print(f"GDrive remote staging flush error on exit ({job_id}): {flush_exc!r}")
+
+        async def _on_file_done(file_res: dict) -> None:
+            nonlocal last_commit_ts, uncommitted_files, uncommitted_bytes, bg_commit_task, bg_remote_flush_task
+            if file_res.get("skipped"):
+                return
+            if is_remote:
+                if bg_remote_flush_task is not None and bg_remote_flush_task.done():
+                    bg_remote_flush_task.result()
+                    bg_remote_flush_task = None
+                dest_p = file_res.get("dest_path")
+                if dest_p:
+                    pending_remote_files.append(Path(dest_p))
+                uncommitted_files += 1
+                uncommitted_bytes += int(file_res.get("container_size") or file_res.get("original_size") or 0)
+                now_mono = time.monotonic()
+                if (
+                    uncommitted_files >= REMOTE_FLUSH_FILES
+                    or uncommitted_bytes >= REMOTE_FLUSH_BYTES
+                    or (uncommitted_files > 0 and (now_mono - last_commit_ts) >= REMOTE_FLUSH_INTERVAL_SEC)
+                ):
+                    if (
+                        bg_remote_flush_task is not None
+                        and not bg_remote_flush_task.done()
+                        and uncommitted_bytes >= REMOTE_STAGE_BACKPRESSURE_BYTES
+                    ):
+                        await bg_remote_flush_task
+                        bg_remote_flush_task = None
+                    if bg_remote_flush_task is None or bg_remote_flush_task.done():
+                        if bg_remote_flush_task is not None:
+                            bg_remote_flush_task.result()
+                        bg_remote_flush_task = asyncio.create_task(_flush_remote_staging(include_all=False))
+                        last_commit_ts = now_mono
+                        uncommitted_files = 0
+                        uncommitted_bytes = 0
+                return
+
+            adjust_storage_used_cache(int(file_res.get("container_size") or 0))
+            uncommitted_files += 1
+            uncommitted_bytes += int(file_res.get("original_size") or 0)
+            now_mono = time.monotonic()
+            if (
+                uncommitted_files >= 200
+                or uncommitted_bytes >= 2 * 1024 * 1024 * 1024
+                or (now_mono - last_commit_ts) >= 120.0
+            ):
+                if bg_commit_task is None or bg_commit_task.done():
+                    bg_commit_task = asyncio.create_task(commit_volume())
+                    last_commit_ts = now_mono
+                    uncommitted_files = 0
+                    uncommitted_bytes = 0
+
+        try:
+            if is_remote:
+                assert staging_vault is not None
+                clean_rel = target_folder_rel.replace("\\", "/").strip("/")
+                target_dir = (staging_vault / clean_rel) if clean_rel else staging_vault
+                root = staging_vault
+                await run_in_threadpool(ensure_dir, target_dir)
+
+                remote_existing_sizes: dict[str, int] = {}
+                if target_vol is not None and mode == "oauth":
+                    remote_list_root = f"/vault/{clean_rel}" if clean_rel else "/vault"
+                    try:
+                        entries = await target_vol.listdir.aio(remote_list_root, recursive=True)
+                        for entry in entries:
+                            etype = getattr(entry.type, "value", entry.type)
+                            if etype != 1:
+                                continue
+                            epath = str(entry.path or "").lstrip("/")
+                            if epath.startswith("vault/"):
+                                epath = epath[len("vault/"):]
+                            if epath:
+                                remote_existing_sizes[epath] = int(entry.size or 0)
+                    except Exception as exc:
+                        print(f"Remote volume pre-index skipped ({job_id}): {exc}")
+
+                def _remote_existing_check(dest_path: Path, total_expected: int) -> Optional[int]:
+                    try:
+                        rel_key = dest_path.relative_to(staging_vault).as_posix()
+                    except ValueError:
+                        return None
+                    existing_sz = remote_existing_sizes.get(rel_key)
+                    if existing_sz is not None and existing_sz > total_expected:
+                        return existing_sz
+                    return None
+
+                async with _gdrive_http_client_factory() as client:
+                    if mode == "oauth":
+                        res = await gdrive_bridge.import_from_gdrive_oauth(
+                            client=client,
+                            file_id=file_id,
+                            access_token=access_token,
+                            dest_dir=target_dir,
+                            sanitize_fn=sanitize_filename,
+                            key=key_bytes,
+                            salt_b64=salt_b64,
+                            iterations=iterations,
+                            epoch=epoch,
+                            max_size=MAX_UPLOAD_SIZE,
+                            quota_check_fn=lambda _: None,
+                            custom_name=custom_name,
+                            progress_cb=_on_progress,
+                            token_manager=token_manager,
+                            file_done_cb=_on_file_done,
+                            existing_check_fn=_remote_existing_check,
+                            progress_detail_cb=_on_progress_detail,
+                        )
+                    else:
+                        res = await gdrive_bridge.import_from_gdrive_public(
+                            client=client,
+                            url_or_id=url_str,
+                            dest_dir=target_dir,
+                            sanitize_fn=sanitize_filename,
+                            key=key_bytes,
+                            salt_b64=salt_b64,
+                            iterations=iterations,
+                            epoch=epoch,
+                            max_size=MAX_UPLOAD_SIZE,
+                            quota_check_fn=lambda _: None,
+                            custom_name=custom_name,
+                            progress_cb=_on_progress,
+                        )
+                rel_path = str(res["dest_path"].relative_to(root)).replace("\\", "/")
+                if bg_remote_flush_task is not None:
+                    await bg_remote_flush_task
+                    bg_remote_flush_task = None
+                await _flush_remote_staging(include_all=True)
+            else:
+                await reload_volume()
+                async with volume_io_guard():
+                    target_dir = resolve_vault_path(target_folder_rel, allow_root=True)
+                    root = vault_root()
+                    await run_in_threadpool(ensure_dir, target_dir)
+                    async with _gdrive_http_client_factory() as client:
+                        if mode == "oauth":
+                            res = await gdrive_bridge.import_from_gdrive_oauth(
+                                client=client,
+                                file_id=file_id,
+                                access_token=access_token,
+                                dest_dir=target_dir,
+                                sanitize_fn=sanitize_filename,
+                                key=key_bytes,
+                                salt_b64=salt_b64,
+                                iterations=iterations,
+                                epoch=epoch,
+                                max_size=MAX_UPLOAD_SIZE,
+                                quota_check_fn=check_quota,
+                                custom_name=custom_name,
+                                progress_cb=_on_progress,
+                                token_manager=token_manager,
+                                file_done_cb=_on_file_done,
+                                progress_detail_cb=_on_progress_detail,
+                            )
+                        else:
+                            res = await gdrive_bridge.import_from_gdrive_public(
+                                client=client,
+                                url_or_id=url_str,
+                                dest_dir=target_dir,
+                                sanitize_fn=sanitize_filename,
+                                key=key_bytes,
+                                salt_b64=salt_b64,
+                                iterations=iterations,
+                                epoch=epoch,
+                                max_size=MAX_UPLOAD_SIZE,
+                                quota_check_fn=check_quota,
+                                custom_name=custom_name,
+                                progress_cb=_on_progress,
+                            )
+
+                    rel_path = str(res["dest_path"].relative_to(root)).replace("\\", "/")
+                    files_failed_count = int(res.get("files_failed") or 0)
+                    warning_msg = res.get("warning")
+                    activity_text = f"Импортирован из Google Drive «{res['original_name']}»"
+                    if files_failed_count > 0:
+                        print(f"GDrive import partial warning ({job_id}): {warning_msg}")
+                        activity_text += f" (пропущено файлов: {files_failed_count})"
+                    await run_in_threadpool(
+                        record_activity,
+                        "gdrive_import",
+                        activity_text,
+                        rel_path,
+                    )
+                if bg_commit_task is not None:
+                    await bg_commit_task
+                await commit_volume()
+
+            files_failed_count = int(res.get("files_failed") or 0)
+            warning_msg = res.get("warning")
+            skipped_final = int(res.get("skipped_bytes") or job.get("skipped_bytes") or 0)
+            job["name"] = res["original_name"]
+            job["vault_path"] = rel_path
+            job["transferred_bytes"] = res["original_size"]
+            job["skipped_bytes"] = skipped_final
+            job["downloaded_bytes"] = max(0, res["original_size"] - skipped_final)
+            job["remaining_bytes"] = 0
+            job["total_bytes"] = res["original_size"]
+            job["speed_bps"] = 0
+            job["warning"] = warning_msg
+            job["files_failed"] = files_failed_count
+            job["failed_files"] = res.get("failed_files") or []
+            _mark_job_finished(job, "done")
+        except asyncio.CancelledError:
+            if is_remote:
+                await _drain_remote_staging_on_exit()
+            elif uncommitted_files > 0:
+                await commit_volume()
+            job["speed_bps"] = 0
+            job["error"] = "Операция остановлена пользователем."
+            _mark_job_finished(job, "cancelled")
+        except HTTPException as exc:
+            if is_remote:
+                await _drain_remote_staging_on_exit()
+            elif uncommitted_files > 0:
+                await commit_volume()
+            print(f"GDrive import HTTP error ({job_id}): {exc.detail!r}")
+            job["error"] = exc.detail
+            _mark_job_finished(job, "error")
+        except Exception as exc:
+            if is_remote:
+                await _drain_remote_staging_on_exit()
+            elif uncommitted_files > 0:
+                await commit_volume()
+            print(f"GDrive import error ({job_id}): {exc!r}")
+            traceback.print_exc()
+            job["error"] = str(exc) or "Не удалось импортировать файл из Google Drive."
+            _mark_job_finished(job, "error")
+        finally:
+            if bg_remote_flush_task is not None and not bg_remote_flush_task.done():
+                await asyncio.gather(bg_remote_flush_task, return_exceptions=True)
+            if bg_commit_task is not None and not bg_commit_task.done():
+                await asyncio.gather(bg_commit_task, return_exceptions=True)
+            if staging_root is not None:
+                shutil.rmtree(staging_root, ignore_errors=True)
+            _gdrive_tasks.pop(job_id, None)
+            key_bytes = b""
+            access_token = ""
+            remote_creds = None
+            token_manager.clear()
+
+    await _run_with_job_sync(job, _run_import())
+
+
+@api.post("/api/gdrive/export")
+async def gdrive_start_export(req: GDriveExportRequest, request: Request):
+    """Запускает прямой сервер-серверный экспорт Modal Volume -> Google Drive."""
+    key_bytes = _decode_b64_exact(req.key_b64, 32, "key_b64")
+    access_token = (req.access_token or "").strip()
+    if not access_token:
+        raise HTTPException(status_code=400, detail="Не указан OAuth-токен Google Drive.")
+
+    remote_creds = _extract_remote_volume_headers(request)
+    if remote_creds is not None:
+        rel_vault_path = _normalize_remote_rel(req.path)
+        header = await _read_remote_container_header(remote_creds, rel_vault_path)
+        raw_name = rel_vault_path.rsplit("/", 1)[-1]
+    else:
+        await reload_volume()
+        target = resolve_vault_path(req.path, allow_root=False)
+        if not target.is_file():
+            raise HTTPException(status_code=404, detail="Файл контейнера не найден.")
+        try:
+            header = await run_in_threadpool(gdrive_bridge.read_container_header, target)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        raw_name = target.name
+        rel_vault_path = req.path.strip("/")
+
+    fallback_name = raw_name[:-11] if raw_name.lower().endswith(".modalcloud") else raw_name
+    export_name = (req.custom_name or header.get("originalName") or fallback_name).strip()
+    export_mime = header.get("originalType") or "application/octet-stream"
+    drive_folder_id = (req.drive_folder_id or "").strip() or None
+
+    job_id = secrets.token_hex(8)
+    now = int(time.time())
+    job = {
+        "id": job_id,
+        "direction": "export",
+        "mode": "oauth",
+        "status": "queued",
+        "name": export_name,
+        "vault_path": rel_vault_path,
+        "transferred_bytes": 0,
+        "total_bytes": header.get("originalSize"),
+        "speed_bps": 0,
+        "error": None,
+        "drive_file_id": None,
+        "web_view_link": None,
+        "created_at": now,
+        "started_at": None,
+        "finished_at": None,
+        "updated_at": now,
+    }
+    await _save_gdrive_job(job)
+
+    payload = {
+        "job": dict(job),
+        "key_bytes": key_bytes,
+        "access_token": access_token,
+        "refresh_token": req.refresh_token,
+        "client_id": req.client_id,
+        "client_secret": req.client_secret,
+        "rel_vault_path": rel_vault_path,
+        "export_name": export_name,
+        "export_mime": export_mime,
+        "drive_folder_id": drive_folder_id,
+        "remote_creds": list(remote_creds) if remote_creds is not None else None,
+    }
+    key_bytes = b""
+
+    if _is_modal_container():
+        call = await gdrive_export_worker.spawn.aio(payload)
+        job["call_id"] = call.object_id
+        await _save_gdrive_job(job)
+    else:
+        asyncio.create_task(_execute_gdrive_export(payload))
+    return {"ok": True, "job_id": job_id}
+
+
+async def _execute_gdrive_export(payload: dict) -> None:
+    """Выполняет перенос Modal Volume -> Google Drive (в воркере Modal или локально)."""
+    job: dict = payload["job"]
+    job_id: str = job["id"]
+    key_bytes: bytes = payload["key_bytes"]
+    access_token: str = payload["access_token"]
+    rel_vault_path: str = payload["rel_vault_path"]
+    export_name: str = payload["export_name"]
+    export_mime: str = payload["export_mime"]
+    drive_folder_id: Optional[str] = payload["drive_folder_id"]
+
+    token_manager = gdrive_bridge.GDriveTokenManager(
+        access_token=access_token,
+        refresh_token=payload.get("refresh_token"),
+        client_id=payload.get("client_id"),
+        client_secret=payload.get("client_secret"),
+    )
+
+    async def _run_export() -> None:
+        nonlocal key_bytes, access_token
+        temp_path: Optional[Path] = None
+        enc_temp_path: Optional[Path] = None
+        temp_dir = Path(tempfile.gettempdir()) / "modalcloud_gdrive_tmp"
+        _mark_job_started(job)
+        await _save_gdrive_job(job)
+
+        speed_tracker = _make_gdrive_speed_tracker()
+
+        def _on_upload_progress(transferred: int, total: int) -> None:
+            job["transferred_bytes"] = transferred
+            job["total_bytes"] = total
+            job["speed_bps"] = speed_tracker(transferred)
+            job["updated_at"] = int(time.time())
+
+        try:
+            remote_creds_raw = payload.get("remote_creds")
+            if remote_creds_raw:
+                remote_vol = await _open_remote_volume(tuple(remote_creds_raw))
+                temp_dir.mkdir(parents=True, exist_ok=True)
+                enc_temp_path = temp_dir / f"remote_{job_id}_{secrets.token_hex(4)}.enc"
+                clean_rel = _normalize_remote_rel(rel_vault_path)
+                with open(enc_temp_path, "wb") as enc_handle:
+                    async for chunk in remote_vol.read_file.aio(f"/vault/{clean_rel}"):
+                        enc_handle.write(chunk)
+                temp_path, _ = await run_in_threadpool(
+                    gdrive_bridge.stream_decrypt_container_to_temp,
+                    enc_temp_path,
+                    key_bytes,
+                    temp_dir,
+                )
+                enc_temp_path.unlink(missing_ok=True)
+                enc_temp_path = None
+            else:
+                await reload_volume()
+                target = resolve_vault_path(rel_vault_path, allow_root=False)
+                async with volume_io_guard():
+                    temp_path, _ = await run_in_threadpool(
+                        gdrive_bridge.stream_decrypt_container_to_temp,
+                        target,
+                        key_bytes,
+                        temp_dir,
+                    )
+            async with _gdrive_http_client_factory() as client:
+                uploaded = await gdrive_bridge.upload_to_gdrive_resumable(
+                    client=client,
+                    plain_path=temp_path,
+                    file_name=export_name,
+                    mime_type=export_mime,
+                    access_token=access_token,
+                    drive_folder_id=drive_folder_id,
+                    progress_cb=_on_upload_progress,
+                    token_manager=token_manager,
+                )
+
+            async with volume_io_guard():
+                record_activity(
+                    "gdrive_export",
+                    f"Экспортирован в Google Drive «{export_name}»",
+                    rel_vault_path,
+                )
+            await commit_volume()
+
+            job["name"] = uploaded.get("name") or export_name
+            job["drive_file_id"] = uploaded.get("drive_file_id")
+            job["web_view_link"] = uploaded.get("web_view_link")
+            job["transferred_bytes"] = uploaded.get("size") or job["transferred_bytes"]
+            job["total_bytes"] = uploaded.get("size") or job["total_bytes"]
+            _mark_job_finished(job, "done")
+        except asyncio.CancelledError:
+            job["speed_bps"] = 0
+            job["error"] = "Операция остановлена пользователем."
+            _mark_job_finished(job, "cancelled")
+        except Exception as exc:
+            print(f"GDrive export error ({job_id}): {exc!r}")
+            traceback.print_exc()
+            job["error"] = str(exc) or "Не удалось экспортировать файл в Google Drive."
+            _mark_job_finished(job, "error")
+        finally:
+            _gdrive_tasks.pop(job_id, None)
+            if enc_temp_path is not None:
+                enc_temp_path.unlink(missing_ok=True)
+            if temp_path is not None:
+                temp_path.unlink(missing_ok=True)
+            key_bytes = b""
+            access_token = ""
+            token_manager.clear()
+
+    await _run_with_job_sync(job, _run_export())
+
+
+def _collect_local_export_items(folders: list[str], files: list[str]) -> list[dict]:
+    """Собирает список контейнеров из локального Modal Volume с сохранением относительных подпапок."""
+    root = vault_root()
+    items: list[dict] = []
+    seen: set[str] = set()
+
+    for raw_folder in folders:
+        clean_folder = _normalize_remote_rel(raw_folder)
+        if not clean_folder:
+            continue
+        folder_abs = resolve_vault_path(clean_folder, allow_root=False)
+        if not folder_abs.is_dir():
+            continue
+        top_name = clean_folder.rsplit("/", 1)[-1]
+        for dirpath, dirnames, filenames in os.walk(folder_abs):
+            dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+            dp = Path(dirpath)
+            rel_sub_dir = "" if dp == folder_abs else str(dp.relative_to(folder_abs)).replace("\\", "/")
+            drive_rel_dir = f"{top_name}/{rel_sub_dir}" if rel_sub_dir else top_name
+            for fname in sorted(filenames):
+                if fname.startswith(".") or fname.endswith(".part"):
+                    continue
+                fpath = dp / fname
+                rel_vault = str(fpath.relative_to(root)).replace("\\", "/")
+                if rel_vault in seen or _is_hidden_rel_path(rel_vault):
+                    continue
+                seen.add(rel_vault)
+                try:
+                    sz = fpath.stat().st_size
+                except OSError:
+                    sz = 0
+                items.append({"vault_path": rel_vault, "rel_dir": drive_rel_dir, "size": sz})
+
+    for raw_file in files:
+        clean_file = _normalize_remote_rel(raw_file)
+        if not clean_file or clean_file in seen or _is_hidden_rel_path(clean_file):
+            continue
+        fpath = resolve_vault_path(clean_file, allow_root=False)
+        if not fpath.is_file():
+            continue
+        seen.add(clean_file)
+        try:
+            sz = fpath.stat().st_size
+        except OSError:
+            sz = 0
+        items.append({"vault_path": clean_file, "rel_dir": "", "size": sz})
+
+    return items
+
+
+async def _collect_remote_export_items(remote_vol: Any, folders: list[str], files: list[str]) -> list[dict]:
+    """Собирает список контейнеров из удалённого Modal Volume за минимальное число RPC-вызовов."""
+    items: list[dict] = []
+    seen: set[str] = set()
+
+    for raw_folder in folders:
+        clean_folder = _normalize_remote_rel(raw_folder)
+        if not clean_folder:
+            continue
+        top_name = clean_folder.rsplit("/", 1)[-1]
+        try:
+            entries = await remote_vol.listdir.aio(f"/vault/{clean_folder}", recursive=True)
+        except Exception as exc:
+            if "not found" in str(exc).lower():
+                continue
+            raise
+        for entry in entries:
+            etype = getattr(entry.type, "value", entry.type)
+            if etype != 1:
+                continue
+            epath = _strip_vault_prefix(getattr(entry, "path", ""))
+            if not epath or _is_hidden_rel_path(epath) or epath in seen:
+                continue
+            if epath.rsplit("/", 1)[-1].endswith(".part"):
+                continue
+            if epath.startswith(f"{clean_folder}/"):
+                sub_rel = epath[len(clean_folder) + 1 :]
+            else:
+                sub_rel = epath.rsplit("/", 1)[-1]
+            sub_dir = sub_rel.rsplit("/", 1)[0] if "/" in sub_rel else ""
+            drive_rel_dir = f"{top_name}/{sub_dir}" if sub_dir else top_name
+            seen.add(epath)
+            items.append({
+                "vault_path": epath,
+                "rel_dir": drive_rel_dir,
+                "size": int(getattr(entry, "size", 0) or 0),
+            })
+
+    for raw_file in files:
+        clean_file = _normalize_remote_rel(raw_file)
+        if not clean_file or clean_file in seen or _is_hidden_rel_path(clean_file):
+            continue
+        parent_rel = clean_file.rsplit("/", 1)[0] if "/" in clean_file else ""
+        remote_parent = f"/vault/{parent_rel}" if parent_rel else "/vault"
+        try:
+            entries = await remote_vol.listdir.aio(remote_parent, recursive=False)
+        except Exception:
+            entries = []
+        matched_size = 0
+        found = False
+        for entry in entries:
+            etype = getattr(entry.type, "value", entry.type)
+            if etype != 1:
+                continue
+            epath = _strip_vault_prefix(getattr(entry, "path", ""))
+            if epath == clean_file:
+                matched_size = int(getattr(entry, "size", 0) or 0)
+                found = True
+                break
+        if found:
+            seen.add(clean_file)
+            items.append({"vault_path": clean_file, "rel_dir": "", "size": matched_size})
+
+    return items
+
+
+@api.post("/api/gdrive/export-batch")
+async def gdrive_start_export_batch(req: GDriveExportBatchRequest, request: Request):
+    """Запускает быстрый пакетный сервер-серверный экспорт папок/файлов Modal -> Google Drive."""
+    access_token = (req.access_token or "").strip()
+    if not access_token:
+        raise HTTPException(status_code=400, detail="Не указан OAuth-токен Google Drive.")
+    if not (req.password or "").strip() and not (req.file_password or "").strip():
+        raise HTTPException(status_code=400, detail="Введите мастер-пароль или пароль файла для расшифровки.")
+
+    clean_folders = [_normalize_remote_rel(f) for f in (req.folders or []) if _normalize_remote_rel(f)]
+    clean_files = [_normalize_remote_rel(f) for f in (req.files or []) if _normalize_remote_rel(f)]
+    if not clean_folders and not clean_files:
+        raise HTTPException(status_code=400, detail="Выберите папки или файлы для экспорта в Google Drive.")
+
+    remote_creds = _extract_remote_volume_headers(request)
+    drive_folder_id = (req.drive_folder_id or "").strip() or None
+
+    if len(clean_folders) == 1 and not clean_files:
+        display_name = f"Папка: {clean_folders[0].rsplit('/', 1)[-1]}"
+    elif clean_folders:
+        display_name = f"Папки ({len(clean_folders)}) и файлы ({len(clean_files)})"
+    elif len(clean_files) == 1:
+        raw_fn = clean_files[0].rsplit("/", 1)[-1]
+        display_name = raw_fn[:-11] if raw_fn.lower().endswith(".modalcloud") else raw_fn
+    else:
+        display_name = f"Файлы ({len(clean_files)} шт.)"
+
+    job_id = secrets.token_hex(8)
+    now = int(time.time())
+    job = {
+        "id": job_id,
+        "direction": "export",
+        "mode": "oauth",
+        "status": "queued",
+        "name": display_name[:120],
+        "vault_path": clean_folders[0] if clean_folders else clean_files[0],
+        "transferred_bytes": 0,
+        "total_bytes": None,
+        "files_done": 0,
+        "files_total": None,
+        "files_failed": 0,
+        "failed_files": [],
+        "speed_bps": 0,
+        "error": None,
+        "warning": None,
+        "drive_file_id": None,
+        "web_view_link": None,
+        "created_at": now,
+        "started_at": None,
+        "finished_at": None,
+        "updated_at": now,
+    }
+    await _save_gdrive_job(job)
+
+    payload = {
+        "kind": "batch",
+        "job": dict(job),
+        "folders": clean_folders,
+        "files": clean_files,
+        "password": req.password or "",
+        "file_password": req.file_password or "",
+        "access_token": access_token,
+        "refresh_token": req.refresh_token,
+        "client_id": req.client_id,
+        "client_secret": req.client_secret,
+        "drive_folder_id": drive_folder_id,
+        "remote_creds": list(remote_creds) if remote_creds is not None else None,
+    }
+
+    if _is_modal_container():
+        call = await gdrive_export_worker.spawn.aio(payload)
+        job["call_id"] = call.object_id
+        await _save_gdrive_job(job)
+    else:
+        asyncio.create_task(_execute_gdrive_export_batch(payload))
+    return {"ok": True, "job_id": job_id}
+
+
+async def _execute_gdrive_export_batch(payload: dict) -> None:
+    """Выполняет параллельный пакетный экспорт папок/файлов Modal Volume -> Google Drive."""
+    job: dict = payload["job"]
+    job_id: str = job["id"]
+    folders: list[str] = list(payload.get("folders") or [])
+    files: list[str] = list(payload.get("files") or [])
+    password: str = str(payload.get("password") or "")
+    file_password: str = str(payload.get("file_password") or "")
+    access_token: str = str(payload.get("access_token") or "")
+    drive_folder_id: Optional[str] = payload.get("drive_folder_id")
+    remote_creds_raw = payload.get("remote_creds")
+
+    token_manager = gdrive_bridge.GDriveTokenManager(
+        access_token=access_token,
+        refresh_token=payload.get("refresh_token"),
+        client_id=payload.get("client_id"),
+        client_secret=payload.get("client_secret"),
+    )
+
+    async def _run_batch() -> None:
+        nonlocal password, file_password, access_token
+        temp_dir = Path(tempfile.gettempdir()) / "modalcloud_gdrive_tmp"
+        _mark_job_started(job)
+        await _save_gdrive_job(job)
+
+        speed_tracker = _make_gdrive_speed_tracker()
+
+        def _on_progress_detail(
+            transferred: int,
+            total: int,
+            files_done: int,
+            files_total: int,
+            files_failed: int,
+        ) -> None:
+            job["transferred_bytes"] = transferred
+            if total > 0:
+                job["total_bytes"] = total
+            job["files_done"] = files_done
+            job["files_total"] = files_total
+            job["files_failed"] = files_failed
+            job["speed_bps"] = speed_tracker(transferred)
+            job["updated_at"] = int(time.time())
+
+        try:
+            remote_vol = None
+            if remote_creds_raw:
+                remote_vol = await _open_remote_volume(tuple(remote_creds_raw))
+                items = await _collect_remote_export_items(remote_vol, folders, files)
+                local_resolver = None
+            else:
+                await reload_volume()
+                items = await run_in_threadpool(_collect_local_export_items, folders, files)
+                local_resolver = lambda vp: resolve_vault_path(vp, allow_root=False)  # noqa: E731
+
+            if not items:
+                raise ValueError("В выбранных папках нет файлов для экспорта.")
+
+            job["files_total"] = len(items)
+            job["total_bytes"] = sum(max(0, int(it.get("size") or 0)) for it in items)
+            job["updated_at"] = int(time.time())
+            await _save_gdrive_job(job)
+
+            async with _gdrive_http_client_factory() as client:
+                summary = await gdrive_bridge.export_batch_to_gdrive(
+                    client=client,
+                    items=items,
+                    access_token=access_token,
+                    drive_folder_id=drive_folder_id,
+                    password=password or None,
+                    file_password=file_password or None,
+                    local_resolver=local_resolver,
+                    remote_vol=remote_vol,
+                    temp_dir=temp_dir,
+                    token_manager=token_manager,
+                    progress_detail_cb=_on_progress_detail,
+                )
+
+            files_done = int(summary["files_done"])
+            files_total = int(summary["total_files"])
+            files_failed = int(summary["files_failed"])
+            job["files_done"] = files_done
+            job["files_total"] = files_total
+            job["files_failed"] = files_failed
+            job["failed_files"] = summary.get("failed_files") or []
+            job["transferred_bytes"] = summary.get("transferred_bytes") or job["transferred_bytes"]
+            if summary.get("total_bytes"):
+                job["total_bytes"] = summary["total_bytes"]
+            root_drv_id = summary.get("root_drive_folder_id")
+            if root_drv_id:
+                job["drive_file_id"] = root_drv_id
+                job["web_view_link"] = f"https://drive.google.com/drive/folders/{root_drv_id}"
+
+            if files_done == 0 and files_failed > 0:
+                first_err = (job["failed_files"][0] if job["failed_files"] else "Ошибка экспорта.")
+                raise ValueError(f"Не удалось экспортировать файлы ({files_failed} шт.): {first_err}")
+
+            async with volume_io_guard():
+                record_activity(
+                    "gdrive_export",
+                    f"Экспортировано в Google Drive: {files_done}/{files_total} файлов ({job['name']})",
+                    job.get("vault_path") or "",
+                )
+            await commit_volume()
+
+            if files_failed > 0:
+                job["warning"] = f"Передано {files_done} из {files_total} ф., не удалось: {files_failed}."
+            job["speed_bps"] = 0
+            _mark_job_finished(job, "done")
+        except asyncio.CancelledError:
+            job["speed_bps"] = 0
+            job["error"] = "Операция остановлена пользователем."
+            _mark_job_finished(job, "cancelled")
+        except Exception as exc:
+            print(f"GDrive batch export error ({job_id}): {exc!r}")
+            traceback.print_exc()
+            job["speed_bps"] = 0
+            job["error"] = str(exc) or "Не удалось экспортировать файлы в Google Drive."
+            _mark_job_finished(job, "error")
+        finally:
+            _gdrive_tasks.pop(job_id, None)
+            password = ""
+            file_password = ""
+            access_token = ""
+            payload.clear()
+            token_manager.clear()
+
+    await _run_with_job_sync(job, _run_batch())
+
+
+@api.post("/api/gdrive/transfer")
+async def gdrive_start_transfer(req: GDriveToGDriveRequest):
+    """Запускает гибридный прямой перенос папок и файлов Google Drive -> Google Drive."""
+    src_access_token = (req.src_access_token or "").strip()
+    dst_access_token = (req.dst_access_token or "").strip()
+    if not src_access_token or not dst_access_token:
+        raise HTTPException(status_code=400, detail="Не указаны OAuth-токены источника или получателя Google Drive.")
+
+    clean_items: list[dict] = []
+    for it in (req.items or []):
+        fid = (it.file_id or "").strip()
+        if not fid:
+            continue
+        clean_items.append(
+            {
+                "file_id": fid,
+                "name": (it.name or "").strip() or None,
+                "is_folder": bool(it.is_folder),
+                "mime_type": (it.mime_type or "").strip() or None,
+                "size": int(it.size) if it.size is not None and int(it.size) >= 0 else None,
+            }
+        )
+    if not clean_items:
+        raise HTTPException(status_code=400, detail="Выберите файлы или папки Google Drive для переноса.")
+
+    folder_items = [it for it in clean_items if it["is_folder"]]
+    file_items = [it for it in clean_items if not it["is_folder"]]
+    if len(folder_items) == 1 and not file_items:
+        display_name = f"Папка: {folder_items[0].get('name') or folder_items[0]['file_id']}"
+    elif folder_items and file_items:
+        display_name = f"Папки ({len(folder_items)}) и файлы ({len(file_items)})"
+    elif folder_items:
+        display_name = f"Папки ({len(folder_items)} шт.)"
+    elif len(file_items) == 1:
+        display_name = str(file_items[0].get("name") or file_items[0]["file_id"])
+    else:
+        display_name = f"Файлы ({len(file_items)} шт.)"
+
+    dst_folder_id = (req.dst_folder_id or "").strip() or None
+    src_email = (req.src_email or "").strip() or None
+    dst_email = (req.dst_email or "").strip() or None
+    total_known = sum(int(it["size"]) for it in clean_items if it.get("size") is not None)
+
+    job_id = secrets.token_hex(8)
+    now = int(time.time())
+    job = {
+        "id": job_id,
+        "direction": "drive_to_drive",
+        "mode": "hybrid",
+        "status": "queued",
+        "name": display_name[:120],
+        "vault_path": f"{src_email or 'drive'} -> {dst_email or 'drive'}",
+        "transferred_bytes": 0,
+        "skipped_bytes": 0,
+        "total_bytes": total_known if total_known > 0 else None,
+        "files_done": 0,
+        "files_total": len(clean_items) if not folder_items else None,
+        "files_failed": 0,
+        "failed_files": [],
+        "server_copied_files": 0,
+        "streamed_files": 0,
+        "speed_bps": 0,
+        "error": None,
+        "warning": None,
+        "drive_file_id": None,
+        "web_view_link": None,
+        "created_at": now,
+        "started_at": None,
+        "finished_at": None,
+        "updated_at": now,
+    }
+    await _save_gdrive_job(job)
+
+    payload = {
+        "kind": "drive_to_drive",
+        "job": dict(job),
+        "items": clean_items,
+        "src_access_token": src_access_token,
+        "src_refresh_token": req.src_refresh_token,
+        "src_client_id": req.src_client_id,
+        "src_client_secret": req.src_client_secret,
+        "src_email": src_email,
+        "dst_access_token": dst_access_token,
+        "dst_refresh_token": req.dst_refresh_token,
+        "dst_client_id": req.dst_client_id,
+        "dst_client_secret": req.dst_client_secret,
+        "dst_email": dst_email,
+        "dst_folder_id": dst_folder_id,
+    }
+
+    if _is_modal_container():
+        call = await gdrive_export_worker.spawn.aio(payload)
+        job["call_id"] = call.object_id
+        await _save_gdrive_job(job)
+    else:
+        asyncio.create_task(_execute_gdrive_to_gdrive(payload))
+    return {"ok": True, "job_id": job_id}
+
+
+async def _execute_gdrive_to_gdrive(payload: dict) -> None:
+    """Выполняет гибридный перенос Google Drive -> Google Drive в фоне."""
+    job: dict = payload["job"]
+    job_id: str = job["id"]
+    items: list[dict] = list(payload.get("items") or [])
+    src_access_token: str = str(payload.get("src_access_token") or "")
+    dst_access_token: str = str(payload.get("dst_access_token") or "")
+    src_email: Optional[str] = payload.get("src_email")
+    dst_email: Optional[str] = payload.get("dst_email")
+    dst_folder_id: Optional[str] = payload.get("dst_folder_id")
+
+    src_tm = gdrive_bridge.GDriveTokenManager(
+        access_token=src_access_token,
+        refresh_token=payload.get("src_refresh_token"),
+        client_id=payload.get("src_client_id"),
+        client_secret=payload.get("src_client_secret"),
+    )
+    dst_tm = gdrive_bridge.GDriveTokenManager(
+        access_token=dst_access_token,
+        refresh_token=payload.get("dst_refresh_token"),
+        client_id=payload.get("dst_client_id"),
+        client_secret=payload.get("dst_client_secret"),
+    )
+
+    async def _run_transfer() -> None:
+        nonlocal src_access_token, dst_access_token
+        _mark_job_started(job)
+        await _save_gdrive_job(job)
+
+        speed_tracker = _make_gdrive_speed_tracker()
+
+        def _on_skipped(skipped: int) -> None:
+            job["skipped_bytes"] = max(0, int(skipped))
+
+        def _on_progress_detail(
+            transferred: int,
+            total: int,
+            files_done: int,
+            files_total: int,
+            files_failed: int,
+        ) -> None:
+            job["transferred_bytes"] = transferred
+            if total > 0:
+                job["total_bytes"] = total
+            job["files_done"] = files_done
+            job["files_total"] = files_total
+            job["files_failed"] = files_failed
+            active_transferred = max(0, transferred - int(job.get("skipped_bytes") or 0))
+            job["speed_bps"] = speed_tracker(active_transferred)
+            job["updated_at"] = int(time.time())
+
+        try:
+            async with _gdrive_http_client_factory() as client:
+                summary = await gdrive_bridge.transfer_gdrive_to_gdrive(
+                    client=client,
+                    items=items,
+                    src_access_token=src_access_token,
+                    dst_access_token=dst_access_token,
+                    src_token_manager=src_tm,
+                    dst_token_manager=dst_tm,
+                    src_email=src_email,
+                    dst_email=dst_email,
+                    dst_folder_id=dst_folder_id,
+                    progress_detail_cb=_on_progress_detail,
+                    skipped_cb=_on_skipped,
+                )
+
+            files_done = int(summary["files_done"])
+            files_total = int(summary["total_files"])
+            files_failed = int(summary["files_failed"])
+            server_copied = int(summary.get("server_copied_files") or 0)
+            streamed = int(summary.get("streamed_files") or 0)
+
+            job["files_done"] = files_done
+            job["files_total"] = files_total
+            job["files_failed"] = files_failed
+            job["failed_files"] = summary.get("failed_files") or []
+            job["server_copied_files"] = server_copied
+            job["streamed_files"] = streamed
+            job["transferred_bytes"] = summary.get("transferred_bytes") or job["transferred_bytes"]
+            job["skipped_bytes"] = int(summary.get("skipped_bytes") or job.get("skipped_bytes") or 0)
+            if summary.get("total_bytes"):
+                job["total_bytes"] = summary["total_bytes"]
+            root_drv_id = summary.get("root_drive_folder_id")
+            if root_drv_id:
+                job["drive_file_id"] = root_drv_id
+                job["web_view_link"] = f"https://drive.google.com/drive/folders/{root_drv_id}"
+
+            if files_done == 0 and files_failed > 0:
+                first_err = job["failed_files"][0] if job["failed_files"] else "Ошибка переноса."
+                raise ValueError(f"Не удалось перенести файлы ({files_failed} шт.): {first_err}")
+
+            async with volume_io_guard():
+                record_activity(
+                    "gdrive_transfer",
+                    (
+                        f"Перенесено Google Drive -> Google Drive: {files_done}/{files_total} файлов "
+                        f"(внутри Google: {server_copied}, через Modal RAM: {streamed}) ({job['name']})"
+                    ),
+                    job.get("vault_path") or "",
+                )
+            await commit_volume()
+
+            if files_failed > 0:
+                job["warning"] = f"Передано {files_done} из {files_total} ф., не удалось: {files_failed}."
+            job["speed_bps"] = 0
+            _mark_job_finished(job, "done")
+        except asyncio.CancelledError:
+            job["speed_bps"] = 0
+            job["error"] = "Операция остановлена пользователем."
+            _mark_job_finished(job, "cancelled")
+        except Exception as exc:
+            print(f"GDrive->GDrive transfer error ({job_id}): {exc!r}")
+            traceback.print_exc()
+            job["speed_bps"] = 0
+            job["error"] = str(exc) or "Не удалось выполнить перенос между Google Drive."
+            _mark_job_finished(job, "error")
+        finally:
+            _gdrive_tasks.pop(job_id, None)
+            src_access_token = ""
+            dst_access_token = ""
+            payload.clear()
+            src_tm.clear()
+            dst_tm.clear()
+
+    await _run_with_job_sync(job, _run_transfer())
+
+
+@api.get("/api/gdrive/jobs")
+async def gdrive_list_jobs():
+    """Возвращает список последних задач прямого переноса Google Drive <-> Modal."""
+    jobs = await _list_gdrive_jobs()
+    return {"jobs": jobs[:50]}
+
+
+@api.get("/api/gdrive/jobs/{job_id}")
+async def gdrive_get_job(job_id: str):
+    """Возвращает статус конкретной задачи переноса."""
+    job = await _load_gdrive_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Задача переноса не найдена.")
+    return job
+
+
+@api.post("/api/gdrive/jobs/{job_id}/cancel")
+async def gdrive_cancel_job(job_id: str):
+    """Принудительно останавливает активную или ожидающую задачу переноса Google Drive <-> Modal."""
+    job = await _load_gdrive_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Задача переноса не найдена.")
+    if job.get("status") in ("queued", "running"):
+        job["speed_bps"] = 0
+        job["error"] = "Операция остановлена пользователем."
+        _mark_job_finished(job, "cancelled")
+        if _is_modal_container():
+            try:
+                await gdrive_jobs_dict.put.aio(f"cancel:{job_id}", True)
+            except Exception:
+                pass
+            call_id = job.get("call_id")
+            if call_id:
+                try:
+                    await modal.FunctionCall.from_id(call_id).cancel.aio()
+                except Exception:
+                    pass
+        await _save_gdrive_job(job)
+        task = _gdrive_tasks.get(job_id)
+        if task and not task.done():
+            task.cancel()
+    return {"ok": True, "job": job}
+
+
+@api.delete("/api/gdrive/jobs/{job_id}")
+async def gdrive_delete_job(job_id: str):
+    """Удаляет завершённую, ошибочную или остановленную задачу из истории."""
+    job = await _load_gdrive_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Задача переноса не найдена.")
+    if job.get("status") not in _FINISHED_GDRIVE_JOB_STATUSES:
+        raise HTTPException(
+            status_code=409,
+            detail="Нельзя удалить активную задачу. Сначала остановите её.",
+        )
+    await _delete_gdrive_job(job_id)
+    return {"ok": True, "deleted": job_id}
+
+
+@api.post("/api/gdrive/jobs/clear")
+async def gdrive_clear_jobs(body: Optional[GDriveJobsClearRequest] = None):
+    """Очищает историю задач переноса с указанными завершёнными статусами."""
+    requested = body.statuses if body and body.statuses else None
+    if requested:
+        statuses = {str(s).strip() for s in requested if str(s).strip() in _FINISHED_GDRIVE_JOB_STATUSES}
+        if not statuses:
+            raise HTTPException(
+                status_code=400,
+                detail="Укажите корректные статусы для очистки: done, error, cancelled.",
+            )
+    else:
+        statuses = set(_FINISHED_GDRIVE_JOB_STATUSES)
+    deleted_count = await _clear_gdrive_jobs(statuses)
+    return {"ok": True, "deleted_count": deleted_count}
+
+
+def _clean_rel_subpath(raw_path: str) -> str:
+    parts = [p for p in str(raw_path or "").replace("\\", "/").split("/") if p and p not in (".", "..")]
+    return "/".join(parts)
+
+
+@api.post("/api/modal/import")
+async def modal_start_import(req: ModalTransferRequest, request: Request):
+    """Запускает прямой сервер-серверный перенос Modal -> Modal."""
+    src_url = (req.source_url or "").strip().rstrip("/")
+    if not (src_url.startswith("http://") or src_url.startswith("https://")):
+        raise HTTPException(status_code=400, detail="Укажите корректный URL исходного сервера Modal.")
+    src_auth_key = _decode_b64_exact(req.source_auth_key_b64, 32, "source_auth_key_b64")
+    src_auth_label = (req.source_auth_label or "modalcloud-auth-v2").strip() or "modalcloud-auth-v2"
+    if not req.items:
+        raise HTTPException(status_code=400, detail="Не выбраны файлы для переноса.")
+
+    target_folder_rel = (req.target_folder or "").replace("\\", "/").strip("/")
+    resolve_vault_path(target_folder_rel, allow_root=True)
+
+    target_key_bytes: Optional[bytes] = None
+    if req.source_password is not None and req.source_password != "":
+        if not req.target_key_b64 or not req.target_salt_b64:
+            raise HTTPException(status_code=400, detail="Для перешифровки требуются target_key_b64 и target_salt_b64.")
+        target_key_bytes = _decode_b64_exact(req.target_key_b64, 32, "target_key_b64")
+        _decode_b64_exact(req.target_salt_b64, 16, "target_salt_b64")
+        if not (100_000 <= req.target_iterations <= 2_000_000):
+            raise HTTPException(status_code=400, detail="Недопустимое число итераций PBKDF2.")
+
+    req_tid = (req.target_modal_token_id or "").strip()
+    req_tsec = (req.target_modal_token_secret or "").strip()
+    if bool(req_tid) != bool(req_tsec):
+        raise HTTPException(
+            status_code=400,
+            detail="Для записи в удалённый Volume передайте оба параметра: target_modal_token_id и target_modal_token_secret.",
+        )
+
+    remote_creds: Optional[tuple[str, str, str, Optional[str]]] = None
+    if req_tid and req_tsec:
+        remote_creds = (
+            req_tid,
+            req_tsec,
+            (req.target_modal_volume_name or "modalcloud-vault-volume").strip() or "modalcloud-vault-volume",
+            (req.target_modal_environment or "").strip() or None,
+        )
+    else:
+        remote_creds = _extract_remote_volume_headers(request)
+
+    if remote_creds is not None:
+        remote_auth = getattr(request.state, "remote_auth_state", None)
+        if remote_auth is None:
+            remote_auth = await _load_remote_volume_auth(*remote_creds)
+        epoch = remote_auth.get("key_id") if isinstance(remote_auth, dict) else None
+    else:
+        epoch = get_auth_state().get("key_id")
+
+    normalized_items: list[dict] = []
+    expected_total = 0
+    for it in req.items:
+        src_p = _clean_rel_subpath(it.source_path)
+        if not src_p:
+            continue
+        rel_p = _clean_rel_subpath(it.rel_path or src_p.split("/")[-1])
+        if not rel_p:
+            rel_p = src_p.split("/")[-1]
+        sz = int(it.size) if (it.size is not None and int(it.size) > 0) else 0
+        expected_total += sz
+        normalized_items.append({"source_path": src_p, "rel_path": rel_p, "size": sz})
+
+    if not normalized_items:
+        raise HTTPException(status_code=400, detail="Список файлов для переноса пуст.")
+
+    job_id = secrets.token_hex(8)
+    now = int(time.time())
+    op_label = "Перемещение" if req.delete_source else "Копирование"
+    if len(normalized_items) == 1:
+        display_name = f"Modal: {normalized_items[0]['rel_path']}"[:120]
+    else:
+        display_name = f"Modal ({op_label}): {len(normalized_items)} файл(ов)"
+
+    job = {
+        "id": job_id,
+        "direction": "import",
+        "mode": "modal",
+        "status": "queued",
+        "name": display_name,
+        "vault_path": target_folder_rel,
+        "transferred_bytes": 0,
+        "skipped_bytes": 0,
+        "downloaded_bytes": 0,
+        "remaining_bytes": expected_total if expected_total > 0 else None,
+        "total_bytes": expected_total if expected_total > 0 else None,
+        "speed_bps": 0,
+        "error": None,
+        "warning": None,
+        "files_failed": 0,
+        "failed_files": [],
+        "drive_file_id": None,
+        "web_view_link": None,
+        "created_at": now,
+        "started_at": None,
+        "finished_at": None,
+        "updated_at": now,
+    }
+    await _save_gdrive_job(job)
+
+    allowed_remote_hdrs = {
+        k: v
+        for k, v in (req.source_remote_headers or {}).items()
+        if k
+        in (
+            "X-Modal-Target-Token-Id",
+            "X-Modal-Target-Token-Secret",
+            "X-Modal-Target-Volume",
+            "X-Modal-Target-Env",
+        )
+        and v
+    }
+
+    source_is_local = False
+    if not allowed_remote_hdrs:
+        req_host = (
+            (
+                request.headers.get("x-forwarded-host")
+                or request.headers.get("host")
+                or request.url.netloc
+                or ""
+            )
+            .split(",")[0]
+            .strip()
+            .lower()
+        )
+        src_host = (urlparse(src_url).netloc or "").strip().lower()
+        local_auth = get_auth_state()
+        if src_host and req_host and src_host == req_host and isinstance(local_auth, dict) and local_auth.get("key"):
+            try:
+                local_key_bytes = base64.b64decode(local_auth["key"])
+                if len(local_key_bytes) == 32 and hmac.compare_digest(src_auth_key, local_key_bytes):
+                    source_is_local = True
+            except Exception:
+                pass
+
+    normalized_source_folders: list[str] = []
+    seen_folders: set[str] = set()
+    for raw_f in req.source_folders or []:
+        clean_f = _clean_rel_subpath(raw_f)
+        if clean_f and clean_f not in seen_folders:
+            seen_folders.add(clean_f)
+            normalized_source_folders.append(clean_f)
+
+    payload = {
+        "job": dict(job),
+        "source_url": src_url,
+        "source_auth_key": src_auth_key,
+        "source_auth_label": src_auth_label,
+        "source_remote_headers": allowed_remote_hdrs,
+        "source_is_local": source_is_local,
+        "items": normalized_items,
+        "source_folders": normalized_source_folders,
+        "target_folder_rel": target_folder_rel,
+        "delete_source": bool(req.delete_source),
+        "skip_existing": bool(req.skip_existing),
+        "source_password": req.source_password,
+        "target_key_bytes": target_key_bytes,
+        "target_salt_b64": req.target_salt_b64,
+        "target_iterations": req.target_iterations,
+        "epoch": epoch,
+        "remote_creds": remote_creds,
+    }
+    target_key_bytes = None
+
+    if _is_modal_container():
+        call = await modal_transfer_worker.spawn.aio(payload)
+        job["call_id"] = call.object_id
+        await _save_gdrive_job(job)
+    else:
+        asyncio.create_task(_execute_modal_transfer(payload))
+    return {"ok": True, "job_id": job_id}
+
+
+async def _execute_modal_transfer(payload: dict) -> None:
+    """Выполняет прямой перенос Modal -> Modal в фоне."""
+    job: dict = payload["job"]
+    job_id: str = job["id"]
+    src_url: str = payload["source_url"]
+    src_auth_key: bytes = payload["source_auth_key"]
+    src_auth_label: str = payload.get("source_auth_label") or "modalcloud-auth-v2"
+    src_remote_headers: dict[str, str] = payload.get("source_remote_headers") or {}
+    source_is_local: bool = bool(payload.get("source_is_local")) and not bool(src_remote_headers)
+    items: list[dict] = payload["items"]
+    raw_source_folders: list[str] = [
+        _clean_rel_subpath(f) for f in (payload.get("source_folders") or []) if _clean_rel_subpath(f)
+    ]
+    # Убираем дочерние папки, если их родительская папка уже выбрана целиком
+    source_folders: list[str] = []
+    for cand_f in sorted(set(raw_source_folders), key=lambda s: (s.count("/"), len(s))):
+        if not any(cand_f == parent or cand_f.startswith(parent + "/") for parent in source_folders):
+            source_folders.append(cand_f)
+    target_folder_rel: str = payload["target_folder_rel"]
+    delete_source: bool = bool(payload.get("delete_source"))
+    skip_existing: bool = bool(payload.get("skip_existing"))
+    source_password: Optional[str] = payload.get("source_password")
+    target_key_bytes: Optional[bytes] = payload.get("target_key_bytes")
+    target_salt_b64: Optional[str] = payload.get("target_salt_b64")
+    target_iterations: int = int(payload.get("target_iterations") or 600_000)
+    epoch = payload.get("epoch")
+    remote_creds = payload.get("remote_creds")
+
+    async def _run_transfer() -> None:
+        _mark_job_started(job)
+        await _save_gdrive_job(job)
+
+        speed_tracker = _make_gdrive_speed_tracker()
+        is_remote = remote_creds is not None
+        needs_reencrypt = bool(source_password and target_key_bytes and target_salt_b64)
+        reencrypt_key_cache: dict[tuple[bytes, int], bytes] = {}
+        reencrypt_sem = asyncio.Semaphore(max(2, os.cpu_count() or 4))
+
+        staging_root: Optional[Path] = None
+        staging_vault: Optional[Path] = None
+        target_vol = None
+        local_vault_root = Path(VAULT_DIR).resolve()
+
+        if source_is_local or not is_remote:
+            await reload_volume()
+
+        need_staging = is_remote and not (source_is_local and not needs_reencrypt)
+        if is_remote:
+            r_tid, r_tsec, r_vol, r_env = remote_creds  # type: ignore[misc]
+            target_client = await modal.Client.from_credentials.aio(r_tid, r_tsec)
+            target_vol = modal.Volume.from_name(
+                r_vol,
+                environment_name=r_env,
+                client=target_client,
+                create_if_missing=True,
+            )
+            if need_staging:
+                staging_root = Path(tempfile.mkdtemp(prefix=f"modal_xfer_{job_id}_"))
+                staging_vault = staging_root / "vault"
+                staging_vault.mkdir(parents=True, exist_ok=True)
+                root = staging_vault
+            else:
+                root = local_vault_root
+        else:
+            root = local_vault_root
+
+        clean_base = target_folder_rel.replace("\\", "/").strip("/")
+        dest_base = (root / clean_base) if clean_base else root
+        if not (source_is_local and is_remote and not needs_reencrypt):
+            await run_in_threadpool(ensure_dir, dest_base)
+
+        remote_existing: set[str] = set()
+        if is_remote and target_vol is not None and skip_existing:
+            remote_list_root = f"/vault/{clean_base}" if clean_base else "/vault"
+            try:
+                entries = await target_vol.listdir.aio(remote_list_root, recursive=True)
+                for entry in entries:
+                    etype = getattr(entry.type, "value", entry.type)
+                    if etype == 1:
+                        epath = str(entry.path or "").lstrip("/")
+                        if epath.startswith("vault/"):
+                            epath = epath[len("vault/"):]
+                        if epath:
+                            remote_existing.add(epath)
+            except Exception:
+                pass
+
+        def _sign_source_headers(method: str, req_path: str) -> dict[str, str]:
+            stamp = int(time.time())
+            nonce = secrets.token_hex(16)
+            clean_p = unquote(req_path)
+            msg = f"{src_auth_label}:{stamp}:{nonce}:{method.upper()}:{clean_p}".encode("utf-8")
+            sig = hmac.new(src_auth_key, msg, hashlib.sha256).hexdigest()
+            return {"Authorization": f"ModalCloud v2:{stamp}:{nonce}:{sig}", **src_remote_headers}
+
+        src_tid = (src_remote_headers.get("X-Modal-Target-Token-Id") or "").strip()
+        src_tsec = (src_remote_headers.get("X-Modal-Target-Token-Secret") or "").strip()
+        src_vol_name = (src_remote_headers.get("X-Modal-Target-Volume") or "modalcloud-vault-volume").strip() or "modalcloud-vault-volume"
+        src_env_name = (src_remote_headers.get("X-Modal-Target-Env") or "").strip() or None
+        source_vol = (
+            await _open_remote_volume((src_tid, src_tsec, src_vol_name, src_env_name))
+            if (src_tid and src_tsec)
+            else None
+        )
+
+        transferred_total = 0
+        skipped_total = 0
+        failed_files: list[str] = []
+        pending_remote_upload: list[tuple[Path, str, str, int]] = []
+        pending_remote_bytes = 0
+        staged_bytes = 0
+        batch_lock = asyncio.Lock()
+        upload_sem = asyncio.Semaphore(MODAL_XFER_UPLOAD_CONCURRENCY)
+        delete_sem = asyncio.Semaphore(MODAL_XFER_DELETE_CONCURRENCY)
+        large_file_sem = asyncio.Semaphore(MODAL_XFER_LARGE_FILE_CONCURRENCY)
+        commit_lock = asyncio.Lock()
+        local_batch_lock = asyncio.Lock()
+        uncommitted_local_files = 0
+        uncommitted_local_bytes = 0
+        last_local_commit_ts = time.monotonic()
+        pending_delete_after_commit: list[str] = []
+        bg_upload_tasks: set[asyncio.Task] = set()
+        bg_delete_tasks: set[asyncio.Task] = set()
+        deferred_folder_files: dict[str, list[str]] = {f: [] for f in source_folders}
+        folder_has_errors: set[str] = set()
+        folder_transferred_count: dict[str, int] = {f: 0 for f in source_folders}
+
+        _TRANSIENT_VOLUME_ERROR_MARKERS = (
+            "too many layers",
+            "429",
+            "rate limit",
+            "temporarily unavailable",
+            "deadline exceeded",
+            "resource exhausted",
+        )
+
+        async def _retry_volume_op(coro_factory, *, max_attempts: int = 6):
+            for attempt in range(max_attempts):
+                try:
+                    return await coro_factory()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    msg = str(exc).lower()
+                    is_transient = any(marker in msg for marker in _TRANSIENT_VOLUME_ERROR_MARKERS)
+                    if not is_transient or attempt >= max_attempts - 1:
+                        raise
+                    delay = min(60.0, 5.0 * (2 ** attempt))
+                    await asyncio.sleep(delay)
+
+        def _in_source_folder(sp: str) -> Optional[str]:
+            clean_sp = _clean_rel_subpath(sp)
+            for fld in source_folders:
+                if clean_sp.startswith(fld + "/"):
+                    return fld
+            return None
+
+        def _mark_file_failed(sp: str, err: object) -> None:
+            failed_files.append(f"{sp}: {err}")
+            fld = _in_source_folder(sp)
+            if fld is not None:
+                folder_has_errors.add(fld)
+
+        def _record_progress(delta: int, *, skipped: bool = False) -> None:
+            nonlocal transferred_total, skipped_total
+            if skipped:
+                skipped_total += delta
+                job["skipped_bytes"] = skipped_total
+            transferred_total += delta
+            downloaded = max(0, transferred_total - skipped_total)
+            job["transferred_bytes"] = transferred_total
+            job["downloaded_bytes"] = downloaded
+            if job.get("total_bytes"):
+                job["remaining_bytes"] = max(0, int(job["total_bytes"]) - transferred_total)
+            if not skipped:
+                job["speed_bps"] = speed_tracker(downloaded)
+            job["updated_at"] = int(time.time())
+
+        def _resolve_local_source(src_p: str) -> Optional[Path]:
+            try:
+                clean_src = _normalize_remote_rel(src_p)
+            except HTTPException:
+                return None
+            if not clean_src:
+                return None
+            cand = (local_vault_root / clean_src).resolve()
+            if not cand.is_relative_to(local_vault_root) or cand == local_vault_root:
+                return None
+            return cand
+
+        async def _delete_source_batch(http_client: Optional[httpx.AsyncClient], src_paths: list[str]) -> None:
+            if not delete_source or not src_paths:
+                return
+            if source_is_local:
+                for sp in src_paths:
+                    cand = _resolve_local_source(sp)
+                    if cand is not None:
+                        try:
+                            cand.unlink(missing_ok=True)
+                        except OSError as exc:
+                            failed_files.append(f"{sp}: {exc}")
+                return
+
+            if source_vol is not None:
+                async def _del_one_vol(sp: str) -> None:
+                    clean_src = _normalize_remote_rel(sp)
+                    async with delete_sem:
+                        try:
+                            await _retry_volume_op(
+                                lambda p=clean_src: source_vol.remove_file.aio(f"/vault/{p}", recursive=False)
+                            )
+                        except FileNotFoundError:
+                            pass
+                        except Exception as exc:
+                            failed_files.append(f"{sp}: {exc}")
+
+                await asyncio.gather(*(_del_one_vol(sp) for sp in src_paths))
+                return
+
+            if http_client is None:
+                return
+
+            async def _del_one_http(sp: str) -> None:
+                del_req_path = f"/api/files/{quote(sp, safe='/')}"
+                del_url = f"{src_url}{del_req_path}"
+                async with delete_sem:
+                    try:
+                        del_resp = await http_client.delete(
+                            del_url, headers=_sign_source_headers("DELETE", del_req_path)
+                        )
+                        if del_resp.status_code not in (200, 204, 404):
+                            failed_files.append(f"{sp}: HTTP {del_resp.status_code}")
+                    except Exception as exc:
+                        failed_files.append(f"{sp}: {exc}")
+
+            bulk_req_path = "/api/bulk"
+            bulk_url = f"{src_url}{bulk_req_path}"
+            for i in range(0, len(src_paths), 300):
+                chunk_paths = src_paths[i : i + 300]
+                try:
+                    resp = await http_client.post(
+                        bulk_url,
+                        json={"action": "delete", "paths": chunk_paths},
+                        headers=_sign_source_headers("POST", bulk_req_path),
+                    )
+                except Exception:
+                    await asyncio.gather(*(_del_one_http(sp) for sp in chunk_paths))
+                    continue
+
+                if resp.status_code == 200:
+                    try:
+                        data = resp.json()
+                    except Exception:
+                        data = {}
+                    for f_item in data.get("failed") or []:
+                        if isinstance(f_item, dict):
+                            err_msg = str(f_item.get("error") or "")
+                            if "не найден" in err_msg.lower():
+                                continue
+                            failed_files.append(f"{f_item.get('path')}: {err_msg}")
+                elif resp.status_code in (404, 405):
+                    await asyncio.gather(*(_del_one_http(sp) for sp in chunk_paths))
+                else:
+                    failed_files.append(f"bulk delete HTTP {resp.status_code}")
+
+        def _track_bg_task(task: asyncio.Task, task_set: set[asyncio.Task]) -> None:
+            task_set.add(task)
+            task.add_done_callback(task_set.discard)
+
+        def _record_success_for_folder(src_p: str, *, add_to_deferred: bool = True) -> Optional[str]:
+            fld = _in_source_folder(src_p)
+            if fld is not None:
+                folder_transferred_count[fld] = folder_transferred_count.get(fld, 0) + 1
+                if add_to_deferred:
+                    deferred_folder_files.setdefault(fld, []).append(src_p)
+            return fld
+
+        async def _finalize_source_folders_deletion(http_client: Optional[httpx.AsyncClient]) -> bool:
+            """Удаляет целиком перенесённые папки за 1 вызов, если в них не было ошибок."""
+            if not delete_source or not source_folders:
+                return False
+            local_dirty = False
+            for fld in source_folders:
+                if fld in folder_has_errors:
+                    files_to_del = deferred_folder_files.get(fld) or []
+                    if files_to_del:
+                        await _delete_source_batch(http_client, files_to_del)
+                        if source_is_local:
+                            local_dirty = True
+                    continue
+                if folder_transferred_count.get(fld, 0) <= 0:
+                    continue
+
+                if source_is_local:
+                    cand = _resolve_local_source(fld)
+                    if cand is not None and cand.exists():
+                        try:
+                            await run_in_threadpool(shutil.rmtree, cand, True)
+                            local_dirty = True
+                        except Exception as exc:
+                            failed_files.append(f"{fld}: {exc}")
+                    continue
+
+                if source_vol is not None:
+                    try:
+                        await _retry_volume_op(
+                            lambda f=fld: source_vol.remove_file.aio(f"/vault/{f}", recursive=True)
+                        )
+                    except FileNotFoundError:
+                        pass
+                    except Exception as exc:
+                        failed_files.append(f"{fld}: {exc}")
+                    continue
+
+                if http_client is not None:
+                    bulk_req_path = "/api/bulk"
+                    bulk_url = f"{src_url}{bulk_req_path}"
+                    bulk_ok = False
+                    try:
+                        resp = await http_client.post(
+                            bulk_url,
+                            json={"action": "delete", "paths": [fld]},
+                            headers=_sign_source_headers("POST", bulk_req_path),
+                        )
+                        if resp.status_code == 200:
+                            data = resp.json() if resp.content else {}
+                            if not (data.get("failed") or []):
+                                bulk_ok = True
+                    except Exception:
+                        pass
+                    if not bulk_ok:
+                        files_to_del = deferred_folder_files.get(fld) or []
+                        if files_to_del:
+                            await _delete_source_batch(http_client, files_to_del)
+            return local_dirty
+
+        async def _upload_remote_batch(
+            http_client: httpx.AsyncClient, batch_items: list[tuple[Path, str, str, int]]
+        ) -> None:
+            nonlocal staged_bytes
+            if not is_remote or target_vol is None or not batch_items:
+                return
+            upload_ok = False
+            try:
+                async def _do_batch_upload() -> None:
+                    async with target_vol.batch_upload.aio(force=True) as batch:
+                        for local_p, rel_v, _, _ in batch_items:
+                            batch.put_file(local_p, f"/vault/{rel_v}")
+
+                async with upload_sem:
+                    await _retry_volume_op(_do_batch_upload)
+                upload_ok = True
+            except Exception as batch_exc:
+                for _, _, src_p, _ in batch_items:
+                    _mark_file_failed(src_p, batch_exc)
+            finally:
+                freed = 0
+                for local_p, _, _, sz in batch_items:
+                    freed += sz
+                    try:
+                        local_p.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                async with batch_lock:
+                    staged_bytes = max(0, staged_bytes - freed)
+
+            if upload_ok and delete_source:
+                direct_delete_paths: list[str] = []
+                for _, _, src_p, _ in batch_items:
+                    if _record_success_for_folder(src_p) is None:
+                        direct_delete_paths.append(src_p)
+                if direct_delete_paths:
+                    del_task = asyncio.create_task(_delete_source_batch(http_client, direct_delete_paths))
+                    _track_bg_task(del_task, bg_delete_tasks)
+
+        async def _flush_remote_batch(http_client: httpx.AsyncClient) -> None:
+            nonlocal pending_remote_bytes
+            if not is_remote or target_vol is None:
+                return
+            async with batch_lock:
+                if not pending_remote_upload:
+                    return
+                batch_items = list(pending_remote_upload)
+                pending_remote_upload.clear()
+                pending_remote_bytes = 0
+            await _upload_remote_batch(http_client, batch_items)
+
+        async def _run_local_to_remote_direct() -> None:
+            assert target_vol is not None
+            batches: list[list[tuple[Path, str, str, int]]] = []
+            cur_batch: list[tuple[Path, str, str, int]] = []
+            cur_bytes = 0
+
+            for item in items:
+                src_path = item["source_path"]
+                rel_path = item["rel_path"]
+                item_size = int(item.get("size") or 0)
+                src_local_path = _resolve_local_source(src_path)
+                if src_local_path is None:
+                    _mark_file_failed(src_path, "недопустимый путь")
+                    continue
+                virtual_dest = (local_vault_root / clean_base / rel_path).resolve() if clean_base else (local_vault_root / rel_path).resolve()
+                if not virtual_dest.is_relative_to(local_vault_root):
+                    _mark_file_failed(src_path, "недопустимый путь")
+                    continue
+                rel_vault = virtual_dest.relative_to(local_vault_root).as_posix()
+
+                if skip_existing and rel_vault in remote_existing:
+                    _record_progress(item_size, skipped=True)
+                    _record_success_for_folder(src_path)
+                    continue
+                if not src_local_path.is_file():
+                    _mark_file_failed(src_path, "файл не найден в хранилище.")
+                    continue
+
+                file_sz = src_local_path.stat().st_size
+                cur_batch.append((src_local_path, rel_vault, src_path, file_sz))
+                cur_bytes += file_sz
+                if len(cur_batch) >= MODAL_XFER_BATCH_FILES or cur_bytes >= MODAL_XFER_BATCH_BYTES:
+                    batches.append(cur_batch)
+                    cur_batch = []
+                    cur_bytes = 0
+
+            if cur_batch:
+                batches.append(cur_batch)
+
+            local_deleted_dirty = False
+
+            async def _push_direct_batch(b_items: list[tuple[Path, str, str, int]]) -> None:
+                nonlocal local_deleted_dirty
+                try:
+                    async def _do_push() -> None:
+                        async with target_vol.batch_upload.aio(force=True) as batch:
+                            for local_p, rel_v, _, _ in b_items:
+                                batch.put_file(local_p, f"/vault/{rel_v}")
+
+                    async with upload_sem:
+                        await _retry_volume_op(_do_push)
+                    batch_sz = sum(sz for _, _, _, sz in b_items)
+                    _record_progress(batch_sz)
+                    if delete_source:
+                        for local_p, _, src_p, _ in b_items:
+                            if _record_success_for_folder(src_p) is not None:
+                                continue
+                            try:
+                                local_p.unlink(missing_ok=True)
+                            except OSError as exc:
+                                failed_files.append(f"{src_p}: {exc}")
+                        local_deleted_dirty = True
+                except Exception as exc:
+                    for _, _, src_p, _ in b_items:
+                        _mark_file_failed(src_p, exc)
+
+            if batches:
+                await asyncio.gather(*(_push_direct_batch(b) for b in batches))
+            if await _finalize_source_folders_deletion(None):
+                local_deleted_dirty = True
+            if local_deleted_dirty:
+                async with commit_lock:
+                    await _retry_volume_op(commit_volume)
+
+        transfer_sem = asyncio.Semaphore(MODAL_XFER_CONCURRENCY)
+
+        async def _run_local_to_local() -> None:
+            nonlocal uncommitted_local_files, uncommitted_local_bytes, last_local_commit_ts
+
+            async def _copy_or_move_one(item: dict) -> None:
+                nonlocal uncommitted_local_files, uncommitted_local_bytes, last_local_commit_ts
+                async with transfer_sem:
+                    src_path = item["source_path"]
+                    rel_path = item["rel_path"]
+                    item_size = int(item.get("size") or 0)
+                    src_local_path = _resolve_local_source(src_path)
+                    dest_path = (dest_base / rel_path).resolve()
+                    if src_local_path is None or not dest_path.is_relative_to(local_vault_root):
+                        _mark_file_failed(src_path, "недопустимый путь")
+                        return
+                    if skip_existing and dest_path.is_file():
+                        _record_progress(item_size, skipped=True)
+                        return
+                    if src_local_path == dest_path and not needs_reencrypt:
+                        _record_progress(item_size, skipped=True)
+                        return
+                    if not src_local_path.is_file():
+                        _mark_file_failed(src_path, "файл не найден в хранилище.")
+                        return
+
+                    await run_in_threadpool(ensure_dir, dest_path.parent)
+                    try:
+                        if needs_reencrypt:
+                            async with reencrypt_sem:
+                                await run_in_threadpool(
+                                    gdrive_bridge.reencrypt_container_file,
+                                    src_local_path,
+                                    source_password,
+                                    dest_path,
+                                    target_key_bytes,
+                                    target_salt_b64,
+                                    target_iterations,
+                                    epoch,
+                                    key_cache=reencrypt_key_cache,
+                                    preserve_src=not delete_source,
+                                )
+                        elif delete_source:
+                            await run_in_threadpool(os.replace, src_local_path, dest_path)
+                        else:
+                            await run_in_threadpool(shutil.copyfile, src_local_path, dest_path)
+
+                        file_sz = dest_path.stat().st_size if dest_path.exists() else item_size
+                        _record_progress(file_sz)
+                        if not delete_source:
+                            adjust_storage_used_cache(file_sz)
+
+                        do_commit = False
+                        async with local_batch_lock:
+                            uncommitted_local_files += 1
+                            uncommitted_local_bytes += file_sz
+                            now_mono = time.monotonic()
+                            if (
+                                uncommitted_local_files >= MODAL_XFER_LOCAL_COMMIT_FILES
+                                or uncommitted_local_bytes >= MODAL_XFER_LOCAL_COMMIT_BYTES
+                                or (now_mono - last_local_commit_ts) >= MODAL_XFER_LOCAL_COMMIT_INTERVAL_SEC
+                            ):
+                                uncommitted_local_files = 0
+                                uncommitted_local_bytes = 0
+                                last_local_commit_ts = now_mono
+                                do_commit = True
+                        if do_commit:
+                            async with commit_lock:
+                                await _retry_volume_op(commit_volume)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as file_exc:
+                        _mark_file_failed(src_path, file_exc)
+
+            await asyncio.gather(*(_copy_or_move_one(item) for item in items))
+            async with commit_lock:
+                await _retry_volume_op(commit_volume)
+
+        async def _transfer_one(http_client: httpx.AsyncClient, item: dict) -> None:
+            nonlocal pending_remote_bytes, staged_bytes
+            nonlocal uncommitted_local_files, uncommitted_local_bytes, last_local_commit_ts
+
+            if is_remote:
+                while staged_bytes >= MODAL_XFER_STAGE_BACKPRESSURE_BYTES and bg_upload_tasks:
+                    done, _ = await asyncio.wait(
+                        list(bg_upload_tasks), return_when=asyncio.FIRST_COMPLETED
+                    )
+                    for t in done:
+                        await t
+
+            src_path = item["source_path"]
+            rel_path = item["rel_path"]
+            item_size = int(item.get("size") or 0)
+            dest_path = (dest_base / rel_path).resolve()
+            if not dest_path.is_relative_to(root):
+                _mark_file_failed(src_path, "недопустимый путь")
+                return
+
+            rel_vault = dest_path.relative_to(root).as_posix()
+            if skip_existing:
+                exists_already = (rel_vault in remote_existing) if is_remote else dest_path.is_file()
+                if exists_already:
+                    _record_progress(item_size, skipped=True)
+                    _record_success_for_folder(src_path, add_to_deferred=False)
+                    return
+
+            tmp_path = dest_path.parent / f".modal_xfer_{secrets.token_hex(6)}.tmp"
+            completed_ok = False
+            file_sz = item_size
+            is_large = item_size >= MODAL_XFER_LARGE_FILE_THRESHOLD
+
+            async def _download_and_prepare() -> None:
+                nonlocal completed_ok, file_sz
+                async with transfer_sem:
+                    await run_in_threadpool(ensure_dir, dest_path.parent)
+                    dl_req_path = f"/api/download/{quote(src_path, safe='/')}"
+                    dl_url = f"{src_url}{dl_req_path}"
+                    try:
+                        if source_is_local:
+                            src_local_path = _resolve_local_source(src_path)
+                            if src_local_path is None or not src_local_path.is_file():
+                                raise RuntimeError('HTTP 404: {"detail":"Файл не найден в хранилище."}')
+                            if needs_reencrypt:
+                                async with reencrypt_sem:
+                                    await run_in_threadpool(
+                                        gdrive_bridge.reencrypt_container_file,
+                                        src_local_path,
+                                        source_password,
+                                        dest_path,
+                                        target_key_bytes,
+                                        target_salt_b64,
+                                        target_iterations,
+                                        epoch,
+                                        key_cache=reencrypt_key_cache,
+                                        preserve_src=True,
+                                    )
+                            else:
+                                await run_in_threadpool(shutil.copyfile, src_local_path, dest_path)
+                            file_sz = dest_path.stat().st_size if dest_path.exists() else item_size
+                            _record_progress(file_sz)
+                        else:
+                            if source_vol is not None:
+                                clean_src = _normalize_remote_rel(src_path)
+                                try:
+                                    with open(tmp_path, "wb", buffering=4 * 1024 * 1024) as out_f:
+                                        async for chunk in source_vol.read_file.aio(f"/vault/{clean_src}"):
+                                            if len(chunk) >= 262144:
+                                                await asyncio.to_thread(out_f.write, chunk)
+                                            else:
+                                                out_f.write(chunk)
+                                            _record_progress(len(chunk))
+                                except FileNotFoundError:
+                                    raise RuntimeError('HTTP 404: {"detail":"Файл не найден в хранилище."}')
+                            else:
+                                async with http_client.stream(
+                                    "GET", dl_url, headers=_sign_source_headers("GET", dl_req_path)
+                                ) as resp:
+                                    if resp.status_code != 200:
+                                        body = (await resp.aread()).decode("utf-8", errors="replace")[:200]
+                                        raise RuntimeError(f"HTTP {resp.status_code}: {body}")
+                                    with open(tmp_path, "wb", buffering=4 * 1024 * 1024) as out_f:
+                                        async for chunk in resp.aiter_bytes(chunk_size=1024 * 1024):
+                                            if len(chunk) >= 262144:
+                                                await asyncio.to_thread(out_f.write, chunk)
+                                            else:
+                                                out_f.write(chunk)
+                                            _record_progress(len(chunk))
+
+                            if needs_reencrypt:
+                                async with reencrypt_sem:
+                                    await run_in_threadpool(
+                                        gdrive_bridge.reencrypt_container_file,
+                                        tmp_path,
+                                        source_password,
+                                        dest_path,
+                                        target_key_bytes,
+                                        target_salt_b64,
+                                        target_iterations,
+                                        epoch,
+                                        key_cache=reencrypt_key_cache,
+                                    )
+                            else:
+                                os.replace(tmp_path, dest_path)
+                            file_sz = dest_path.stat().st_size if dest_path.exists() else item_size
+
+                        completed_ok = True
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as file_exc:
+                        _mark_file_failed(src_path, file_exc)
+                    finally:
+                        try:
+                            tmp_path.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+
+            if is_large:
+                async with large_file_sem:
+                    await _download_and_prepare()
+            else:
+                await _download_and_prepare()
+
+            if not completed_ok:
+                return
+
+            if is_remote:
+                batch_to_upload: Optional[list[tuple[Path, str, str, int]]] = None
+                async with batch_lock:
+                    pending_remote_upload.append((dest_path, rel_vault, src_path, file_sz))
+                    pending_remote_bytes += file_sz
+                    staged_bytes += file_sz
+                    if (
+                        len(pending_remote_upload) >= MODAL_XFER_BATCH_FILES
+                        or pending_remote_bytes >= MODAL_XFER_BATCH_BYTES
+                    ):
+                        batch_to_upload = list(pending_remote_upload)
+                        pending_remote_upload.clear()
+                        pending_remote_bytes = 0
+                if batch_to_upload:
+                    up_task = asyncio.create_task(_upload_remote_batch(http_client, batch_to_upload))
+                    _track_bg_task(up_task, bg_upload_tasks)
+            else:
+                adjust_storage_used_cache(file_sz)
+                to_delete: list[str] = []
+                do_commit = False
+                async with local_batch_lock:
+                    if delete_source:
+                        if _record_success_for_folder(src_path) is None:
+                            pending_delete_after_commit.append(src_path)
+                    uncommitted_local_files += 1
+                    uncommitted_local_bytes += file_sz
+                    now_mono = time.monotonic()
+                    if (
+                        uncommitted_local_files >= MODAL_XFER_LOCAL_COMMIT_FILES
+                        or uncommitted_local_bytes >= MODAL_XFER_LOCAL_COMMIT_BYTES
+                        or (now_mono - last_local_commit_ts) >= MODAL_XFER_LOCAL_COMMIT_INTERVAL_SEC
+                    ):
+                        uncommitted_local_files = 0
+                        uncommitted_local_bytes = 0
+                        last_local_commit_ts = now_mono
+                        do_commit = True
+                        if pending_delete_after_commit:
+                            to_delete = list(pending_delete_after_commit)
+                            pending_delete_after_commit.clear()
+                if do_commit:
+                    async with commit_lock:
+                        await _retry_volume_op(commit_volume)
+                    if to_delete:
+                        del_task = asyncio.create_task(_delete_source_batch(http_client, to_delete))
+                        _track_bg_task(del_task, bg_delete_tasks)
+
+        try:
+            if source_is_local and is_remote and not needs_reencrypt:
+                await _run_local_to_remote_direct()
+            elif source_is_local and not is_remote:
+                await _run_local_to_local()
+            else:
+                async with httpx.AsyncClient(
+                    timeout=httpx.Timeout(30.0, read=600.0, write=120.0),
+                    limits=httpx.Limits(max_connections=64, max_keepalive_connections=32),
+                    http2=False,
+                    follow_redirects=True,
+                ) as client:
+                    await asyncio.gather(*(_transfer_one(client, item) for item in items))
+
+                    if is_remote:
+                        await _flush_remote_batch(client)
+                        if bg_upload_tasks:
+                            await asyncio.gather(*list(bg_upload_tasks))
+                    else:
+                        async with commit_lock:
+                            await _retry_volume_op(commit_volume)
+                        async with local_batch_lock:
+                            remaining_delete = list(pending_delete_after_commit)
+                            pending_delete_after_commit.clear()
+                        if remaining_delete:
+                            await _delete_source_batch(client, remaining_delete)
+
+                    if await _finalize_source_folders_deletion(client) and source_is_local:
+                        async with commit_lock:
+                            await _retry_volume_op(commit_volume)
+
+                    if bg_delete_tasks:
+                        await asyncio.gather(*list(bg_delete_tasks))
+
+            job["files_failed"] = len(failed_files)
+            job["failed_files"] = failed_files[:50]
+            if failed_files and len(failed_files) == len(items):
+                final_status = "error"
+                job["error"] = failed_files[0]
+            else:
+                final_status = "done"
+                if failed_files:
+                    job["warning"] = f"Ошибок при переносе файлов: {len(failed_files)}"
+            job["speed_bps"] = 0
+            job["remaining_bytes"] = 0
+            _mark_job_finished(job, final_status)
+        except asyncio.CancelledError:
+            for t in list(bg_upload_tasks) + list(bg_delete_tasks):
+                if not t.done():
+                    t.cancel()
+            if bg_upload_tasks or bg_delete_tasks:
+                await asyncio.gather(*(list(bg_upload_tasks) + list(bg_delete_tasks)), return_exceptions=True)
+            job["speed_bps"] = 0
+            job["error"] = "Операция остановлена пользователем."
+            _mark_job_finished(job, "cancelled")
+        except Exception as exc:
+            job["speed_bps"] = 0
+            job["error"] = str(exc) or exc.__class__.__name__
+            _mark_job_finished(job, "error")
+        finally:
+            reencrypt_key_cache.clear()
+            if staging_root is not None:
+                shutil.rmtree(staging_root, ignore_errors=True)
+
+    await _run_with_job_sync(job, _run_transfer())
+
+
 @api.get("/{full_path:path}")
 async def serve_spa(full_path: str):
     """Отдаёт статику сборки; неизвестные пути — с index.html (SPA)."""
@@ -2533,11 +5836,60 @@ async def serve_spa(full_path: str):
     image=image,
     volumes={"/data": volume},
     env={"MODALCLOUD_QUOTA_BYTES": str(1024 ** 4)},  # квота хранилища: 1 ТБ
+    timeout=86400,
+    cpu=4.0,
+    memory=4096,
+)
+async def gdrive_import_worker(payload: dict) -> None:
+    """Автономный воркер Modal для импорта Google Drive -> Modal Volume (работает при закрытом браузере)."""
+    os.makedirs(VAULT_DIR, exist_ok=True)
+    await _execute_gdrive_import(payload)
+
+
+@app.function(
+    image=image,
+    volumes={"/data": volume},
+    env={"MODALCLOUD_QUOTA_BYTES": str(1024 ** 4)},  # квота хранилища: 1 ТБ
+    timeout=86400,
+    cpu=8.0,
+    memory=8192,
+)
+async def gdrive_export_worker(payload: dict) -> None:
+    """Автономный воркер Modal для экспорта Modal Volume -> Google Drive и Drive -> Drive (работает при закрытом браузере)."""
+    os.makedirs(VAULT_DIR, exist_ok=True)
+    kind = payload.get("kind")
+    if kind == "batch":
+        await _execute_gdrive_export_batch(payload)
+    elif kind == "drive_to_drive":
+        await _execute_gdrive_to_gdrive(payload)
+    else:
+        await _execute_gdrive_export(payload)
+
+
+@app.function(
+    image=image,
+    volumes={"/data": volume},
+    env={"MODALCLOUD_QUOTA_BYTES": str(1024 ** 4)},  # квота хранилища: 1 ТБ
+    timeout=86400,
+    cpu=8.0,
+    memory=8192,
+)
+async def modal_transfer_worker(payload: dict) -> None:
+    """Автономный воркер Modal для прямого переноса Modal <-> Modal."""
+    os.makedirs(VAULT_DIR, exist_ok=True)
+    await _execute_modal_transfer(payload)
+
+
+@app.function(
+    image=image,
+    volumes={"/data": volume},
+    env={"MODALCLOUD_QUOTA_BYTES": str(1024 ** 4)},  # квота хранилища: 1 ТБ
     timeout=3600,
-    memory=2048,
+    cpu=1.0,
+    memory=1024,
     min_containers=0,
     max_containers=1,
-    scaledown_window=300
+    scaledown_window=60
 )
 @modal.asgi_app()
 def web():
