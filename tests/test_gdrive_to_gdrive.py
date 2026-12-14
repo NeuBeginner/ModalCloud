@@ -838,3 +838,208 @@ def test_speed_tracker_decays_to_zero_when_idle(monkeypatch):
         bps = tracker(1024 * 1024)
     assert bps == 0
 
+
+def test_folder_creation_concurrency_is_bounded():
+    in_flight = 0
+    max_in_flight = 0
+
+    class BoundedFolderTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            nonlocal in_flight, max_in_flight
+            path = request.url.path
+            auth = request.headers.get("Authorization", "")
+            if request.method == "POST" and path.endswith("/permissions"):
+                return httpx.Response(201, json={"id": "p_root"})
+            if request.method == "DELETE" and "/permissions/" in path:
+                return httpx.Response(204)
+            if request.method == "GET" and path == "/drive/v3/files":
+                q = request.url.params.get("q", "")
+                if auth == "Bearer tok_dst":
+                    return httpx.Response(200, json={"files": []})
+                if "'root_fld' in parents" in q:
+                    return httpx.Response(
+                        200,
+                        json={
+                            "files": [
+                                {"id": f"sub_{i}", "name": f"Sub_{i}", "mimeType": gdrive_bridge._DRIVE_FOLDER_MIME}
+                                for i in range(10)
+                            ]
+                        },
+                    )
+                for i in range(10):
+                    if f"'sub_{i}' in parents" in q:
+                        return httpx.Response(
+                            200,
+                            json={
+                                "files": [
+                                    {
+                                        "id": f"file_{i}",
+                                        "name": f"f_{i}.bin",
+                                        "mimeType": "application/octet-stream",
+                                        "size": "128",
+                                    }
+                                ]
+                            },
+                        )
+                return httpx.Response(200, json={"files": []})
+            if request.method == "POST" and path == "/drive/v3/files":
+                meta = json.loads(request.content.decode("utf-8"))
+                in_flight += 1
+                if in_flight > max_in_flight:
+                    max_in_flight = in_flight
+                try:
+                    await asyncio.sleep(0.02)
+                finally:
+                    in_flight -= 1
+                return httpx.Response(201, json={"id": f"dst_{meta['name']}", "name": meta["name"]})
+            if request.method == "POST" and path.endswith("/copy"):
+                fid = path.split("/")[-2]
+                return httpx.Response(200, json={"id": f"copy_{fid}", "name": f"{fid}.bin", "size": "128"})
+            return httpx.Response(404)
+
+    async def run():
+        async with httpx.AsyncClient(transport=BoundedFolderTransport()) as client:
+            return await gdrive_bridge.transfer_gdrive_to_gdrive(
+                client=client,
+                items=[{"file_id": "root_fld", "name": "Root", "is_folder": True}],
+                src_access_token="tok_src",
+                dst_access_token="tok_dst",
+                src_email="a@gmail.com",
+                dst_email="b@gmail.com",
+                src_rate_limiter=gdrive_bridge._DriveRateLimiter(min_write_interval=0.0),
+                dst_rate_limiter=gdrive_bridge._DriveRateLimiter(min_write_interval=0.0),
+                concurrency=5,
+                list_concurrency=8,
+            )
+
+    summary = asyncio.run(run())
+    assert summary["files_done"] == 10
+    assert summary["files_failed"] == 0
+    assert max_in_flight <= 2
+
+
+def test_subfolder_quota_error_does_not_abort_sibling_folders(monkeypatch):
+    monkeypatch.setattr(gdrive_bridge, "_MAX_DRIVE_RETRIES", 1)
+    monkeypatch.setattr(gdrive_bridge, "_QUOTA_CIRCUIT_MIN_ERRORS", 8)
+
+    copied: list[str] = []
+
+    class PartialFolderFailTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            path = request.url.path
+            auth = request.headers.get("Authorization", "")
+            if request.method == "POST" and path.endswith("/permissions"):
+                return httpx.Response(201, json={"id": "p_root"})
+            if request.method == "DELETE" and "/permissions/" in path:
+                return httpx.Response(204)
+            if request.method == "GET" and path == "/drive/v3/files":
+                q = request.url.params.get("q", "")
+                if auth == "Bearer tok_dst":
+                    return httpx.Response(200, json={"files": []})
+                if "'root_fld' in parents" in q:
+                    return httpx.Response(
+                        200,
+                        json={
+                            "files": [
+                                {"id": "bad_sub", "name": "BadSub", "mimeType": gdrive_bridge._DRIVE_FOLDER_MIME},
+                                {"id": "good_sub", "name": "GoodSub", "mimeType": gdrive_bridge._DRIVE_FOLDER_MIME},
+                            ]
+                        },
+                    )
+                if "'bad_sub' in parents" in q:
+                    await asyncio.sleep(0.02)
+                    return httpx.Response(
+                        200,
+                        json={"files": [{"id": "bad_file", "name": "bad.bin", "mimeType": "application/octet-stream", "size": "100"}]},
+                    )
+                if "'good_sub' in parents" in q:
+                    await asyncio.sleep(0.03)
+                    return httpx.Response(
+                        200,
+                        json={"files": [{"id": "good_file", "name": "good.bin", "mimeType": "application/octet-stream", "size": "200"}]},
+                    )
+                return httpx.Response(200, json={"files": []})
+            if request.method == "POST" and path == "/drive/v3/files":
+                meta = json.loads(request.content.decode("utf-8"))
+                if meta["name"] == "BadSub":
+                    return httpx.Response(
+                        403,
+                        json={"error": {"errors": [{"reason": "userRateLimitExceeded", "message": "User rate limit exceeded."}]}},
+                    )
+                return httpx.Response(201, json={"id": f"dst_{meta['name']}", "name": meta["name"]})
+            if request.method == "POST" and path.endswith("/copy"):
+                fid = path.split("/")[-2]
+                copied.append(fid)
+                return httpx.Response(200, json={"id": f"copy_{fid}", "name": "good.bin", "size": "200"})
+            return httpx.Response(404)
+
+    async def run():
+        async with httpx.AsyncClient(transport=PartialFolderFailTransport()) as client:
+            return await gdrive_bridge.transfer_gdrive_to_gdrive(
+                client=client,
+                items=[{"file_id": "root_fld", "name": "Root", "is_folder": True}],
+                src_access_token="tok_src",
+                dst_access_token="tok_dst",
+                src_email="a@gmail.com",
+                dst_email="b@gmail.com",
+                src_rate_limiter=gdrive_bridge._DriveRateLimiter(min_write_interval=0.0),
+                dst_rate_limiter=gdrive_bridge._DriveRateLimiter(min_write_interval=0.0),
+            )
+
+    summary = asyncio.run(run())
+    assert summary["files_done"] == 1
+    assert summary["files_failed"] == 1
+    assert copied == ["good_file"]
+    assert len(summary["failed_files"]) == 1
+    assert "BadSub" in summary["failed_files"][0]
+    assert "лимит API" in summary["failed_files"][0]
+
+
+def test_raise_drive_http_error_distinguishes_storage_rate_and_download_quota():
+    storage_body = json.dumps({
+        "error": {"errors": [{"reason": "storageQuotaExceeded", "message": "The user's Drive storage quota has been exceeded."}]}
+    })
+    assert gdrive_bridge._is_transient_drive_403(403, storage_body) is False
+
+    storage_calls = 0
+
+    def storage_handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal storage_calls
+        storage_calls += 1
+        return httpx.Response(403, text=storage_body)
+
+    async def run_storage_req():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(storage_handler)) as client:
+            return await gdrive_bridge._drive_request_with_refresh(
+                client,
+                "POST",
+                "https://www.googleapis.com/drive/v3/files",
+                gdrive_bridge.GDriveTokenManager(access_token="tok"),
+            )
+
+    resp = asyncio.run(run_storage_req())
+    assert resp.status_code == 403
+    assert storage_calls == 1
+
+    with pytest.raises(ValueError) as storage_exc:
+        gdrive_bridge._raise_drive_http_error(403, storage_body, file_name="Qwen_062024ju")
+    assert not isinstance(storage_exc.value, gdrive_bridge._DriveQuotaError)
+    assert "квота хранилища" in str(storage_exc.value)
+    assert gdrive_bridge._is_fatal_folder_error(storage_exc.value) is True
+
+    rate_body = json.dumps({
+        "error": {"errors": [{"reason": "userRateLimitExceeded", "message": "User rate limit exceeded."}]}
+    })
+    with pytest.raises(gdrive_bridge._DriveQuotaError) as rate_exc:
+        gdrive_bridge._raise_drive_http_error(403, rate_body, file_name="Qwen_062024ju")
+    assert "лимит API" in str(rate_exc.value)
+    assert "скачивание" not in str(rate_exc.value)
+
+    dl_body = json.dumps({
+        "error": {"errors": [{"reason": "downloadQuotaExceeded", "message": "The download quota for this file has been exceeded."}]}
+    })
+    with pytest.raises(gdrive_bridge._DriveQuotaError) as dl_exc:
+        gdrive_bridge._raise_drive_http_error(403, dl_body, file_name="weights.bin")
+    assert "скачивание" in str(dl_exc.value)
+
+

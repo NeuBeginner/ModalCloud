@@ -160,6 +160,29 @@ def format_job_timestamps(job: dict) -> str:
     return "  ·  ".join(parts)
 
 
+def extract_job_failed_files(job: dict) -> list[str]:
+    """Извлекает непустые строки из поля failed_files задачи."""
+    raw = job.get("failed_files")
+    if not isinstance(raw, (list, tuple)):
+        return []
+    return [str(item).strip() for item in raw if str(item).strip()]
+
+
+def format_job_warning_text(warning: str, failed_files: list[str], max_inline_len: int = 220) -> str:
+    """Формирует текст предупреждения задачи с кратким указанием первой ошибки."""
+    base = (warning or "").strip()
+    if not failed_files:
+        return base
+    if not base:
+        base = f"Ошибок при передаче файлов: {len(failed_files)}."
+    first = failed_files[0]
+    if len(first) > max_inline_len:
+        first = first[: max_inline_len - 1].rstrip() + "…"
+    if len(failed_files) == 1:
+        return f"{base} — {first}"
+    return f"{base} Первая ошибка: {first}"
+
+
 def _extract_modal_dir_items(data: dict) -> tuple[list[dict], list[dict]]:
     """Извлекает списки папок (с размером и числом файлов) и файлов из ответа /api/files."""
     folders = []
@@ -727,6 +750,337 @@ def _suggest_drive_letter(existing_profiles: list[VaultProfile]) -> str:
     return pick_free_drive_letter("M:", exclude=reserved) or "AUTO"
 
 
+def sort_modal_profile_values(modal_profiles: list[str], include_custom: bool = True) -> list[str]:
+    """Сортирует профили Modal по алфавиту, сохраняя CUSTOM_MODAL_OPTION первым."""
+    seen: set[str] = set()
+    cleaned: list[str] = []
+    for item in modal_profiles or []:
+        name = (item or "").strip()
+        if not name or name == CUSTOM_MODAL_OPTION or name in seen:
+            continue
+        seen.add(name)
+        cleaned.append(name)
+    cleaned.sort(key=str.casefold)
+    if include_custom:
+        return [CUSTOM_MODAL_OPTION] + cleaned
+    return cleaned
+
+
+class SearchableComboBox(ctk.CTkFrame):
+    """Выпадающий список с полем поиска и прокруткой для длинных списков."""
+
+    def __init__(
+        self,
+        master: tk.Misc,
+        values: Optional[list[str]] = None,
+        variable: Optional[tk.StringVar] = None,
+        command: Optional[Callable[[str], None]] = None,
+        search_placeholder: str = "Поиск профиля...",
+        **kwargs,
+    ):
+        kwargs.setdefault("fg_color", "transparent")
+        super().__init__(master, **kwargs)
+        self.grid_columnconfigure(0, weight=1)
+
+        self._values: list[str] = list(values or [])
+        self._filtered_values: list[str] = list(self._values)
+        self._variable = variable if variable is not None else tk.StringVar(
+            value=self._values[0] if self._values else ""
+        )
+        self._command = command
+        self._search_placeholder = search_placeholder
+        self._state = "normal"
+
+        self._popup: Optional[ctk.CTkToplevel] = None
+        self._search_var: Optional[tk.StringVar] = None
+        self._search_entry: Optional[ctk.CTkEntry] = None
+        self._listbox: Optional[tk.Listbox] = None
+        self._prev_grab: Optional[tk.Misc] = None
+        self._last_close_ts: float = 0.0
+
+        self._display_entry = ctk.CTkEntry(
+            self,
+            textvariable=self._variable,
+            state="readonly",
+        )
+        self._display_entry.grid(row=0, column=0, sticky="ew")
+
+        self._arrow_btn = ctk.CTkButton(
+            self,
+            text="▾",
+            width=30,
+            fg_color=("#d1d5db", "#3b3b3b"),
+            hover_color=("#9ca3af", "#4b5563"),
+            text_color=("#111827", "#f3f4f6"),
+            command=self._toggle_popup,
+        )
+        self._arrow_btn.grid(row=0, column=1, padx=(4, 0))
+
+        self._display_entry.bind("<Button-1>", lambda _e: self._toggle_popup())
+        self._display_entry.bind("<Down>", lambda _e: self._open_popup())
+        self._display_entry.bind("<Return>", lambda _e: self._open_popup())
+        self._display_entry.bind("<space>", lambda _e: self._open_popup())
+
+    def get(self) -> str:
+        return self._variable.get()
+
+    def set(self, value: str) -> None:
+        self._variable.set(value)
+
+    def cget(self, attribute_name: str):
+        if attribute_name == "values":
+            return list(self._values)
+        if attribute_name == "state":
+            return self._state
+        return super().cget(attribute_name)
+
+    def configure(self, require_redraw: bool = False, **kwargs):
+        if "values" in kwargs:
+            self._values = list(kwargs.pop("values") or [])
+            self._filtered_values = list(self._values)
+            if self._popup is not None and self._popup.winfo_exists():
+                self._refresh_listbox()
+        if "state" in kwargs:
+            self._state = str(kwargs.pop("state"))
+            btn_state = "disabled" if self._state == "disabled" else "normal"
+            self._arrow_btn.configure(state=btn_state)
+        if "command" in kwargs:
+            self._command = kwargs.pop("command")
+        if kwargs:
+            super().configure(require_redraw=require_redraw, **kwargs)
+
+    def filter_values(self, query: str) -> list[str]:
+        q = (query or "").strip().casefold()
+        if not q:
+            return list(self._values)
+        return [item for item in self._values if q in item.casefold()]
+
+    def _toggle_popup(self) -> None:
+        if self._popup is not None and self._popup.winfo_exists():
+            self._close_popup()
+        else:
+            self._open_popup()
+
+    def _open_popup(self) -> None:
+        if self._state == "disabled" or not self._values:
+            return
+        if self._popup is not None and self._popup.winfo_exists():
+            return
+        if time.monotonic() - self._last_close_ts < 0.15:
+            return
+
+        self.update_idletasks()
+        root = self.winfo_toplevel()
+        self._prev_grab = self.grab_current()
+
+        popup = ctk.CTkToplevel(self)
+        popup.withdraw()
+        popup.overrideredirect(True)
+        popup.transient(root)
+        popup.attributes("-topmost", True)
+        self._popup = popup
+
+        container = ctk.CTkFrame(
+            popup,
+            corner_radius=8,
+            border_width=1,
+            border_color="#4b5563",
+            fg_color="#23272e",
+        )
+        container.pack(fill="both", expand=True)
+        container.grid_columnconfigure(0, weight=1)
+        container.grid_rowconfigure(1, weight=1)
+
+        self._search_var = tk.StringVar()
+        self._search_entry = ctk.CTkEntry(
+            container,
+            textvariable=self._search_var,
+            placeholder_text=self._search_placeholder,
+            height=30,
+        )
+        self._search_entry.grid(row=0, column=0, padx=8, pady=(8, 6), sticky="ew")
+
+        list_frame = ctk.CTkFrame(container, fg_color="transparent")
+        list_frame.grid(row=1, column=0, padx=8, pady=(0, 8), sticky="nsew")
+        list_frame.grid_columnconfigure(0, weight=1)
+        list_frame.grid_rowconfigure(0, weight=1)
+
+        self._listbox = tk.Listbox(
+            list_frame,
+            bg="#2b2b2b",
+            fg="#f3f4f6",
+            selectbackground="#2563eb",
+            selectforeground="#ffffff",
+            activestyle="none",
+            borderwidth=0,
+            highlightthickness=0,
+            exportselection=False,
+            font=("Segoe UI", 11),
+        )
+        self._listbox.grid(row=0, column=0, sticky="nsew")
+
+        scrollbar = ctk.CTkScrollbar(list_frame, command=self._listbox.yview)
+        scrollbar.grid(row=0, column=1, padx=(4, 0), sticky="ns")
+        self._listbox.configure(yscrollcommand=scrollbar.set)
+
+        self._refresh_listbox()
+
+        self._search_var.trace_add("write", lambda *_a: self._refresh_listbox())
+        self._search_entry.bind("<Down>", self._on_search_down)
+        self._search_entry.bind("<Up>", self._on_search_up)
+        self._search_entry.bind("<Return>", self._on_confirm_selection)
+        self._search_entry.bind("<Escape>", lambda _e: self._close_popup())
+
+        self._listbox.bind("<ButtonRelease-1>", self._on_listbox_click)
+        self._listbox.bind("<Return>", self._on_confirm_selection)
+        self._listbox.bind("<Escape>", lambda _e: self._close_popup())
+
+        popup.bind("<Button-1>", self._on_popup_outside_click)
+        popup.bind("<Escape>", lambda _e: self._close_popup())
+        popup.bind("<FocusOut>", self._on_popup_focus_out)
+
+        popup_w = max(self.winfo_width(), 280)
+        row_count = max(1, min(len(self._values), 11))
+        popup_h = min(340, 58 + row_count * 24)
+        x = self.winfo_rootx()
+        y_below = self.winfo_rooty() + self.winfo_height() + 2
+        y_above = self.winfo_rooty() - popup_h - 2
+        screen_h = self.winfo_screenheight()
+        screen_w = self.winfo_screenwidth()
+
+        if x + popup_w > screen_w - 8:
+            x = max(8, screen_w - popup_w - 8)
+        y = y_above if (y_below + popup_h > screen_h - 40 and y_above >= 16) else y_below
+
+        popup.update_idletasks()
+        popup.geometry(f"{popup_w}x{popup_h}+{x}+{y}")
+        popup.deiconify()
+        popup.lift()
+        popup.grab_set()
+        self._search_entry.focus_set()
+
+    def _refresh_listbox(self) -> None:
+        if self._listbox is None or not self._listbox.winfo_exists():
+            return
+        query = self._search_var.get() if self._search_var is not None else ""
+        self._filtered_values = self.filter_values(query)
+        self._listbox.delete(0, tk.END)
+        for item in self._filtered_values:
+            self._listbox.insert(tk.END, item)
+
+        if not self._filtered_values:
+            return
+
+        current = self._variable.get()
+        if not query.strip() and current in self._filtered_values:
+            idx = self._filtered_values.index(current)
+        else:
+            idx = 0
+        self._listbox.selection_clear(0, tk.END)
+        self._listbox.selection_set(idx)
+        self._listbox.activate(idx)
+        self._listbox.see(idx)
+
+    def _move_selection(self, delta: int) -> str:
+        if self._listbox is None or not self._filtered_values:
+            return "break"
+        sel = self._listbox.curselection()
+        cur = sel[0] if sel else 0
+        nxt = max(0, min(len(self._filtered_values) - 1, cur + delta))
+        self._listbox.selection_clear(0, tk.END)
+        self._listbox.selection_set(nxt)
+        self._listbox.activate(nxt)
+        self._listbox.see(nxt)
+        return "break"
+
+    def _on_search_down(self, _event: tk.Event) -> str:
+        return self._move_selection(1)
+
+    def _on_search_up(self, _event: tk.Event) -> str:
+        return self._move_selection(-1)
+
+    def _on_listbox_click(self, event: tk.Event) -> None:
+        if self._listbox is None or not self._filtered_values:
+            return
+        idx = self._listbox.nearest(event.y)
+        if 0 <= idx < len(self._filtered_values):
+            self._select_value(self._filtered_values[idx])
+
+    def _on_confirm_selection(self, _event: tk.Event) -> str:
+        if self._listbox is None or not self._filtered_values:
+            return "break"
+        sel = self._listbox.curselection()
+        idx = sel[0] if sel else 0
+        if 0 <= idx < len(self._filtered_values):
+            self._select_value(self._filtered_values[idx])
+        return "break"
+
+    def _select_value(self, value: str) -> None:
+        self._variable.set(value)
+        self._close_popup()
+        if self._command is not None:
+            self._command(value)
+
+    def _on_popup_outside_click(self, event: tk.Event) -> None:
+        if self._popup is None or not self._popup.winfo_exists():
+            return
+        px = self._popup.winfo_rootx()
+        py = self._popup.winfo_rooty()
+        pw = self._popup.winfo_width()
+        ph = self._popup.winfo_height()
+        if not (px <= event.x_root <= px + pw and py <= event.y_root <= py + ph):
+            self._close_popup()
+
+    def _on_popup_focus_out(self, _event: tk.Event) -> None:
+        if self._popup is None or not self._popup.winfo_exists():
+            return
+        self.after(20, self._check_popup_focus)
+
+    def _check_popup_focus(self) -> None:
+        if self._popup is None or not self._popup.winfo_exists():
+            return
+        try:
+            focused = self._popup.focus_get()
+        except Exception:
+            focused = None
+        if focused is None:
+            self._close_popup()
+            return
+        w: Optional[tk.Misc] = focused
+        while w is not None:
+            if w == self._popup:
+                return
+            w = w.master
+        self._close_popup()
+
+    def _close_popup(self) -> None:
+        popup = self._popup
+        self._popup = None
+        self._search_var = None
+        self._search_entry = None
+        self._listbox = None
+        self._last_close_ts = time.monotonic()
+
+        if popup is not None and popup.winfo_exists():
+            try:
+                popup.grab_release()
+            except Exception:
+                pass
+            try:
+                popup.destroy()
+            except Exception:
+                pass
+
+        prev = self._prev_grab
+        self._prev_grab = None
+        if prev is not None and prev != popup:
+            try:
+                if prev.winfo_exists():
+                    prev.grab_set()
+            except Exception:
+                pass
+
+
 class AddServerDialog(ctk.CTkToplevel):
     """Модальное окно добавления нового сервера / профиля ModalCloud."""
 
@@ -751,6 +1105,8 @@ class AddServerDialog(ctk.CTkToplevel):
         self.grid_columnconfigure(0, weight=1)
         self.grid_rowconfigure(1, weight=1)
 
+        sorted_modal_profiles = sort_modal_profile_values(modal_profiles, include_custom=False)
+
         # Выбираем профиль по умолчанию: активный (если ещё не добавлен) или первый недобавленный.
         existing_modal_names = {
             (p.modal_profile or infer_modal_profile_from_url(p.server_url)).lower()
@@ -760,15 +1116,15 @@ class AddServerDialog(ctk.CTkToplevel):
         if active_modal_profile and active_modal_profile.lower() not in existing_modal_names:
             default_modal = active_modal_profile
         else:
-            for mp in modal_profiles:
+            for mp in sorted_modal_profiles:
                 if mp.lower() not in existing_modal_names:
                     default_modal = mp
                     break
             else:
                 if active_modal_profile:
                     default_modal = active_modal_profile
-                elif modal_profiles:
-                    default_modal = modal_profiles[0]
+                elif sorted_modal_profiles:
+                    default_modal = sorted_modal_profiles[0]
 
         form = ctk.CTkFrame(self, corner_radius=10)
         form.grid(row=0, column=0, padx=14, pady=(14, 8), sticky="new")
@@ -778,9 +1134,9 @@ class AddServerDialog(ctk.CTkToplevel):
         ctk.CTkLabel(form, text="Профиль Modal (~/.modal.toml):").grid(
             row=0, column=0, padx=12, pady=(12, 6), sticky="w"
         )
-        profile_values = ([CUSTOM_MODAL_OPTION] + modal_profiles) if modal_profiles else [CUSTOM_MODAL_OPTION]
+        profile_values = sort_modal_profile_values(sorted_modal_profiles)
         self.modal_profile_var = tk.StringVar(value=default_modal)
-        self.modal_combo = ctk.CTkComboBox(
+        self.modal_combo = SearchableComboBox(
             form,
             values=profile_values,
             variable=self.modal_profile_var,
@@ -1905,9 +2261,9 @@ class ModalCloudDriveApp(ctk.CTk):
 
         # Профиль Modal + кнопка деплоя
         ctk.CTkLabel(form, text="Профиль Modal:").grid(row=1, column=0, padx=14, pady=5, sticky="w")
-        mp_values = ([CUSTOM_MODAL_OPTION] + self._modal_profiles) if self._modal_profiles else [CUSTOM_MODAL_OPTION]
+        mp_values = sort_modal_profile_values(self._modal_profiles)
         self.modal_profile_var = tk.StringVar(value=CUSTOM_MODAL_OPTION)
-        self.modal_profile_combo = ctk.CTkComboBox(form, values=mp_values, variable=self.modal_profile_var)
+        self.modal_profile_combo = SearchableComboBox(form, values=mp_values, variable=self.modal_profile_var)
         self.modal_profile_combo.grid(row=1, column=1, padx=(6, 6), pady=5, sticky="ew")
         self.btn_deploy_selected = ctk.CTkButton(
             form,
@@ -2426,6 +2782,8 @@ class ModalCloudDriveApp(ctk.CTk):
 
     def _open_add_server_dialog(self) -> None:
         self._modal_profiles, self._active_modal_profile = list_modal_profiles()
+        if hasattr(self, "modal_profile_combo"):
+            self.modal_profile_combo.configure(values=sort_modal_profile_values(self._modal_profiles))
         dlg = AddServerDialog(
             self,
             self._modal_profiles,
@@ -3964,7 +4322,7 @@ class ModalCloudDriveApp(ctk.CTk):
             width=84,
             height=28,
             state="normal" if self._gdrive_active_email else "disabled",
-            command=self._gdrive_refresh_drive_list,
+            command=lambda: self._gdrive_refresh_drive_list(refresh_sizes=True),
         )
         self.btn_gdrive_refresh.grid(row=0, column=3, padx=(4, 0))
 
@@ -4685,17 +5043,19 @@ class ModalCloudDriveApp(ctk.CTk):
     ) -> tuple[str, Optional[dict[str, str]], Optional[str], Optional[str]]:
         """Возвращает (effective_url, extra_headers, target_tid, target_tsec) для compute-профиля."""
         target_profile = infer_modal_profile_from_url(target_url)
-        if not target_profile or target_profile.lower() == DEFAULT_COMPUTE_MODAL_PROFILE:
+        if not target_profile:
             return target_url, None, None, None
 
-        candidates: list[str] = [DEFAULT_COMPUTE_MODAL_PROFILE]
-        active_compute = (self.modal_profile_var.get() or "").strip()
+        candidates: list[str] = []
+        modal_var = self.__dict__.get("modal_profile_var")
+        active_compute = (modal_var.get() or "").strip() if modal_var is not None else ""
         if active_compute and active_compute != CUSTOM_MODAL_OPTION:
             candidates.append(active_compute)
         if pid and pid in self.profiles:
             prof_mp = (self.profiles[pid].modal_profile or "").strip()
             if prof_mp:
                 candidates.append(prof_mp)
+        candidates.append(DEFAULT_COMPUTE_MODAL_PROFILE)
 
         compute_profile = next(
             (c for c in candidates if c and c.lower() != target_profile.lower()),
@@ -4760,10 +5120,18 @@ class ModalCloudDriveApp(ctk.CTk):
             detail = str(exc).strip()
             if detail and detail.upper() != "HTTP 404" and "not found" not in detail.lower():
                 return detail
+            modal_var = self.__dict__.get("modal_profile_var")
+            active_compute = (modal_var.get() or "").strip() if modal_var is not None else ""
+            compute_prof = (
+                active_compute
+                if active_compute and active_compute != CUSTOM_MODAL_OPTION
+                else DEFAULT_COMPUTE_MODAL_PROFILE
+            )
             return (
                 f"Сервер или маршрут не найден (HTTP 404). "
-                f"Деплой выполняется только на профиль {DEFAULT_COMPUTE_MODAL_PROFILE} — проверьте, что "
-                f"целевой профиль есть в ~/.modal.toml и сервер {DEFAULT_COMPUTE_MODAL_PROFILE} развёрнут."
+                f"Проверьте, что сервер профиля «{compute_prof}» развёрнут "
+                f"(modal deploy modal_app.py --profile {compute_prof}) "
+                f"и целевой профиль есть в ~/.modal.toml."
             )
         return str(exc)
 
@@ -5597,16 +5965,22 @@ class ModalCloudDriveApp(ctk.CTk):
             if is_dir and fid:
                 self._gdrive_d2d_folder_meta_labels[fid] = meta_lbl
 
+    def _gdrive_clear_folder_size_cache(self, email: str) -> None:
+        clean_email = (email or "").strip().lower()
+        if not clean_email:
+            return
+        size_cache = self.__dict__.get("_gdrive_folder_size_cache")
+        if isinstance(size_cache, dict):
+            for key in [k for k in size_cache if str(k[0] or "").strip().lower() == clean_email]:
+                size_cache.pop(key, None)
+
     def _gdrive_refresh_d2d_drive_folders(self, *, quiet: bool = True, refresh_sizes: bool = False) -> None:
         email = (self.__dict__.get("_gdrive_d2d_email") or "").strip()
         if not email:
             self._gdrive_render_d2d_items()
             return
         if not quiet or refresh_sizes:
-            size_cache = self.__dict__.get("_gdrive_folder_size_cache")
-            if isinstance(size_cache, dict):
-                for key in [k for k in size_cache if k[0] == email]:
-                    size_cache.pop(key, None)
+            self._gdrive_clear_folder_size_cache(email)
         crumbs = self.__dict__.get("_gdrive_d2d_crumbs") or [("root", "Мой диск")]
         folder_id = crumbs[-1][0]
         self._gdrive_d2d_folder_gen = int(self.__dict__.get("_gdrive_d2d_folder_gen") or 0) + 1
@@ -5845,10 +6219,12 @@ class ModalCloudDriveApp(ctk.CTk):
         self.gdrive_search_var.set("")
         self._gdrive_refresh_drive_list()
 
-    def _gdrive_refresh_drive_list(self) -> None:
+    def _gdrive_refresh_drive_list(self, *, refresh_sizes: bool = False) -> None:
         email = self._gdrive_active_email
         if not email:
             return
+        if refresh_sizes:
+            self._gdrive_clear_folder_size_cache(email)
         folder_id, folder_name = self._gdrive_crumbs[-1]
         query_text = (self.gdrive_search_var.get() or "").strip()
         crumb_path = " / ".join(name for _, name in self._gdrive_crumbs)
@@ -6560,7 +6936,12 @@ class ModalCloudDriveApp(ctk.CTk):
                     self._refresh_tree_async(force=True)
                 self._gdrive_fetch_remote_folders_async(quiet=True)
             if new_d2d_done and self.__dict__.get("_gdrive_d2d_email"):
+                d2d_email = str(self.__dict__.get("_gdrive_d2d_email") or "").strip()
                 self._gdrive_refresh_d2d_drive_folders(quiet=True, refresh_sizes=True)
+                active_email = str(self.__dict__.get("_gdrive_active_email") or "").strip()
+                if active_email and active_email.lower() == d2d_email.lower():
+                    self._gdrive_clear_folder_size_cache(active_email)
+                    self._gdrive_refresh_drive_list()
         finally:
             has_active = any(j.get("status") in ("queued", "running") for j in jobs)
             if has_active and not self._gdrive_poll_scheduled and not self._is_quitting:
@@ -6585,6 +6966,89 @@ class ModalCloudDriveApp(ctk.CTk):
         if has_active and not self._gdrive_poll_scheduled:
             self._gdrive_poll_scheduled = True
             self.after(3000, self._gdrive_poll_jobs)
+
+    def _log_job_failed_files_once(self, job: dict, title_text: str, failed_files: list[str]) -> None:
+        if not failed_files:
+            return
+        jid = str(job.get("id") or "") or f"{title_text}:{len(failed_files)}"
+        logged = self.__dict__.setdefault("_logged_failed_job_ids", set())
+        if jid in logged:
+            return
+        logged.add(jid)
+        if not hasattr(self, "_append_log"):
+            return
+        self._append_log(f"[Ошибки передачи] {title_text} (не удалось: {len(failed_files)}):")
+        for item in failed_files[:20]:
+            self._append_log(f"  - {item}")
+        if len(failed_files) > 20:
+            self._append_log(
+                f"  ... и ещё {len(failed_files) - 20} (нажмите «Ошибки ({len(failed_files)})» на карточке задачи)."
+            )
+
+    def _show_job_failed_files_dialog(self, title_text: str, warning_text: str, failed_files: list[str]) -> None:
+        win = ctk.CTkToplevel(self)
+        win.title(f"Ошибки передачи — {title_text}")
+        win.geometry("760x460")
+        win.minsize(560, 320)
+        win.transient(self)
+        win.lift()
+        win.focus_force()
+        win.grid_columnconfigure(0, weight=1)
+        win.grid_rowconfigure(2, weight=1)
+
+        head_lbl = ctk.CTkLabel(
+            win,
+            text=title_text,
+            font=ctk.CTkFont(weight="bold"),
+            anchor="w",
+        )
+        head_lbl.grid(row=0, column=0, padx=14, pady=(12, 2), sticky="ew")
+
+        warn_lbl = ctk.CTkLabel(
+            win,
+            text=warning_text or f"Не удалось передать файлов: {len(failed_files)}",
+            text_color="#fbbf24",
+            anchor="w",
+            wraplength=720,
+            justify="left",
+        )
+        warn_lbl.grid(row=1, column=0, padx=14, pady=(0, 8), sticky="ew")
+
+        full_text = "\n".join(f"{i}. {item}" for i, item in enumerate(failed_files, 1))
+        textbox = ctk.CTkTextbox(win, wrap="word")
+        textbox.grid(row=2, column=0, padx=14, pady=(0, 10), sticky="nsew")
+        textbox.insert("1.0", full_text)
+        textbox.configure(state="disabled")
+
+        btn_row = ctk.CTkFrame(win, fg_color="transparent")
+        btn_row.grid(row=3, column=0, padx=14, pady=(0, 12), sticky="e")
+
+        def _copy_list() -> None:
+            try:
+                self.clipboard_clear()
+                self.clipboard_append(full_text)
+                copy_btn.configure(text="Скопировано")
+                win.after(1500, lambda: copy_btn.winfo_exists() and copy_btn.configure(text="Копировать список"))
+            except Exception:
+                pass
+
+        copy_btn = ctk.CTkButton(
+            btn_row,
+            text="Копировать список",
+            width=150,
+            fg_color="#334155",
+            hover_color="#475569",
+            command=_copy_list,
+        )
+        copy_btn.pack(side="left", padx=(0, 8))
+
+        close_btn = ctk.CTkButton(
+            btn_row,
+            text="Закрыть",
+            width=100,
+            command=win.destroy,
+        )
+        close_btn.pack(side="left")
 
     def _gdrive_render_jobs(self) -> None:
         visible_jobs = self._gdrive_jobs[:12]
@@ -6703,13 +7167,18 @@ class ModalCloudDriveApp(ctk.CTk):
             bar_mode = "indeterminate" if (status == "running" and total_int <= 0) else "determinate"
             bar_val = 1.0 if status == "done" else ratio
 
+            failed_files = extract_job_failed_files(job)
+            failed_files_key = tuple(failed_files)
+            if failed_files:
+                self._log_job_failed_files_once(job, title_text, failed_files)
+
             if job.get("error"):
                 foot_kind = "error"
                 foot_text = str(job["error"])
                 foot_color = "#fca5a5"
-            elif job.get("warning"):
+            elif job.get("warning") or failed_files:
                 foot_kind = "warning"
-                foot_text = str(job["warning"])
+                foot_text = format_job_warning_text(str(job.get("warning") or ""), failed_files)
                 foot_color = "#fbbf24"
             elif job.get("web_view_link"):
                 foot_kind = "link"
@@ -6806,10 +7275,25 @@ class ModalCloudDriveApp(ctk.CTk):
                     hover_color="#475569",
                     command=lambda u=foot_text: webbrowser.open(u),
                 )
+                errors_btn = ctk.CTkButton(
+                    row_frame,
+                    text=f"Ошибки ({len(failed_files)})" if failed_files else "Ошибки",
+                    width=110,
+                    height=24,
+                    fg_color="#92400e",
+                    hover_color="#b45309",
+                    command=lambda t=title_text, w=str(job.get("warning") or ""), ff=list(failed_files): (
+                        self._show_job_failed_files_dialog(t, w, ff)
+                    ),
+                )
                 spacer_lbl = ctk.CTkLabel(row_frame, text="", height=2)
 
                 if foot_kind in ("error", "warning", "vault"):
-                    foot_lbl.grid(row=3, column=0, columnspan=3, padx=10, pady=(0, 6), sticky="w")
+                    if failed_files:
+                        foot_lbl.grid(row=3, column=0, columnspan=1, padx=(10, 6), pady=(0, 6), sticky="w")
+                        errors_btn.grid(row=3, column=1, columnspan=2, padx=(6, 10), pady=(0, 6), sticky="e")
+                    else:
+                        foot_lbl.grid(row=3, column=0, columnspan=3, padx=10, pady=(0, 6), sticky="w")
                 elif foot_kind == "link":
                     link_btn.grid(row=3, column=1, columnspan=2, padx=(6, 10), pady=(0, 6), sticky="e")
                 else:
@@ -6826,6 +7310,7 @@ class ModalCloudDriveApp(ctk.CTk):
                     "pbar": pbar,
                     "foot_lbl": foot_lbl,
                     "link_btn": link_btn,
+                    "errors_btn": errors_btn,
                     "spacer_lbl": spacer_lbl,
                     "row": idx,
                     "title": title_text,
@@ -6839,6 +7324,7 @@ class ModalCloudDriveApp(ctk.CTk):
                     "bar_val": bar_val,
                     "foot_kind": foot_kind,
                     "foot_text": foot_text,
+                    "failed_files_key": failed_files_key,
                 }
                 continue
 
@@ -6890,9 +7376,15 @@ class ModalCloudDriveApp(ctk.CTk):
                 entry["pbar"].set(bar_val)
                 entry["bar_val"] = bar_val
 
-            if entry["foot_kind"] != foot_kind or entry["foot_text"] != foot_text:
+            if (
+                entry["foot_kind"] != foot_kind
+                or entry["foot_text"] != foot_text
+                or entry.get("failed_files_key") != failed_files_key
+            ):
                 entry["foot_lbl"].grid_forget()
                 entry["link_btn"].grid_forget()
+                if "errors_btn" in entry:
+                    entry["errors_btn"].grid_forget()
                 entry["spacer_lbl"].grid_forget()
                 if foot_kind in ("error", "warning", "vault"):
                     entry["foot_lbl"].configure(
@@ -6900,7 +7392,17 @@ class ModalCloudDriveApp(ctk.CTk):
                         text_color=foot_color or "#9ca3af",
                         font=self._gdrive_font_small if foot_kind == "vault" else foot_font_normal,
                     )
-                    entry["foot_lbl"].grid(row=3, column=0, columnspan=3, padx=10, pady=(0, 6), sticky="w")
+                    if failed_files and "errors_btn" in entry:
+                        entry["errors_btn"].configure(
+                            text=f"Ошибки ({len(failed_files)})",
+                            command=lambda t=title_text, w=str(job.get("warning") or ""), ff=list(failed_files): (
+                                self._show_job_failed_files_dialog(t, w, ff)
+                            ),
+                        )
+                        entry["foot_lbl"].grid(row=3, column=0, columnspan=1, padx=(10, 6), pady=(0, 6), sticky="w")
+                        entry["errors_btn"].grid(row=3, column=1, columnspan=2, padx=(6, 10), pady=(0, 6), sticky="e")
+                    else:
+                        entry["foot_lbl"].grid(row=3, column=0, columnspan=3, padx=10, pady=(0, 6), sticky="w")
                 elif foot_kind == "link":
                     entry["link_btn"].configure(command=lambda u=foot_text: webbrowser.open(u))
                     entry["link_btn"].grid(row=3, column=1, columnspan=2, padx=(6, 10), pady=(0, 6), sticky="e")
@@ -6908,6 +7410,7 @@ class ModalCloudDriveApp(ctk.CTk):
                     entry["spacer_lbl"].grid(row=3, column=0, pady=(0, 2))
                 entry["foot_kind"] = foot_kind
                 entry["foot_text"] = foot_text
+                entry["failed_files_key"] = failed_files_key
         self._gdrive_update_jobs_header()
 
     def _gdrive_cancel_job_async(self, job_id: str) -> None:
@@ -7887,7 +8390,19 @@ class ModalCloudDriveApp(ctk.CTk):
 
             bytes_text = f"{format_bytes(transferred)} / {format_bytes(total)}" if total > 0 else format_bytes(transferred)
             speed_text = f"• {format_bytes(speed)}/с" if (status == "running" and speed > 0) else ""
-            err_text = str(job["error"]) if job.get("error") else ""
+            failed_files = extract_job_failed_files(job)
+            failed_files_key = tuple(failed_files)
+            if failed_files:
+                self._log_job_failed_files_once(job, title_text, failed_files)
+            if job.get("error"):
+                err_text = str(job["error"])
+                err_color = "#f87171"
+            elif job.get("warning") or failed_files:
+                err_text = format_job_warning_text(str(job.get("warning") or ""), failed_files)
+                err_color = "#fbbf24"
+            else:
+                err_text = ""
+                err_color = "#f87171"
 
             entry = self._m2m_job_widgets.get(key)
             if entry is None or not entry["frame"].winfo_exists():
@@ -7972,12 +8487,27 @@ class ModalCloudDriveApp(ctk.CTk):
                 err_lbl = ctk.CTkLabel(
                     row_frame,
                     text=err_text,
-                    text_color="#f87171",
+                    text_color=err_color,
                     wraplength=680,
                     justify="left",
                 )
+                errors_btn = ctk.CTkButton(
+                    row_frame,
+                    text=f"Ошибки ({len(failed_files)})" if failed_files else "Ошибки",
+                    width=110,
+                    height=24,
+                    fg_color="#92400e",
+                    hover_color="#b45309",
+                    command=lambda t=title_text, w=str(job.get("warning") or ""), ff=list(failed_files): (
+                        self._show_job_failed_files_dialog(t, w, ff)
+                    ),
+                )
                 if err_text:
-                    err_lbl.grid(row=2, column=0, columnspan=2, padx=10, pady=(0, 6), sticky="w")
+                    if failed_files:
+                        err_lbl.grid(row=2, column=0, columnspan=1, padx=(10, 6), pady=(0, 6), sticky="w")
+                        errors_btn.grid(row=2, column=1, padx=(6, 10), pady=(0, 6), sticky="e")
+                    else:
+                        err_lbl.grid(row=2, column=0, columnspan=2, padx=10, pady=(0, 6), sticky="w")
 
                 row_frame.grid(row=idx, column=0, padx=2, pady=3, sticky="ew")
                 self._m2m_job_widgets[key] = {
@@ -7990,6 +8520,7 @@ class ModalCloudDriveApp(ctk.CTk):
                     "bytes_lbl": bytes_lbl,
                     "speed_lbl": speed_lbl,
                     "err_lbl": err_lbl,
+                    "errors_btn": errors_btn,
                     "row": idx,
                     "title": title_text,
                     "st_text": st_text,
@@ -8000,6 +8531,8 @@ class ModalCloudDriveApp(ctk.CTk):
                     "bytes_text": bytes_text,
                     "speed_text": speed_text,
                     "err": err_text,
+                    "err_color": err_color,
+                    "failed_files_key": failed_files_key,
                 }
                 continue
 
@@ -8034,13 +8567,30 @@ class ModalCloudDriveApp(ctk.CTk):
             if entry["speed_text"] != speed_text:
                 entry["speed_lbl"].configure(text=speed_text)
                 entry["speed_text"] = speed_text
-            if entry["err"] != err_text:
+            if (
+                entry["err"] != err_text
+                or entry.get("err_color") != err_color
+                or entry.get("failed_files_key") != failed_files_key
+            ):
+                entry["err_lbl"].grid_forget()
+                if "errors_btn" in entry:
+                    entry["errors_btn"].grid_forget()
                 if err_text:
-                    entry["err_lbl"].configure(text=err_text)
-                    entry["err_lbl"].grid(row=2, column=0, columnspan=2, padx=10, pady=(0, 6), sticky="w")
-                else:
-                    entry["err_lbl"].grid_forget()
+                    entry["err_lbl"].configure(text=err_text, text_color=err_color)
+                    if failed_files and "errors_btn" in entry:
+                        entry["errors_btn"].configure(
+                            text=f"Ошибки ({len(failed_files)})",
+                            command=lambda t=title_text, w=str(job.get("warning") or ""), ff=list(failed_files): (
+                                self._show_job_failed_files_dialog(t, w, ff)
+                            ),
+                        )
+                        entry["err_lbl"].grid(row=2, column=0, columnspan=1, padx=(10, 6), pady=(0, 6), sticky="w")
+                        entry["errors_btn"].grid(row=2, column=1, padx=(6, 10), pady=(0, 6), sticky="e")
+                    else:
+                        entry["err_lbl"].grid(row=2, column=0, columnspan=2, padx=10, pady=(0, 6), sticky="w")
                 entry["err"] = err_text
+                entry["err_color"] = err_color
+                entry["failed_files_key"] = failed_files_key
         self._m2m_update_jobs_header()
 
     def _m2m_cancel_job_async(self, job_id: str) -> None:

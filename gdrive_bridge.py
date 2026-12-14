@@ -1082,7 +1082,7 @@ class GDriveTokenManager:
 class _DriveRateLimiter:
     """Координирует паузу (cooldown) и адаптивный pacing (AIMD) между воркерами при 403/429/5xx."""
 
-    def __init__(self, *, min_write_interval: float = 0.025) -> None:
+    def __init__(self, *, min_write_interval: float = 0.15) -> None:
         self._cooldown_until: float = 0.0
         self._next_slot: float = 0.0
         self._min_write_interval: float = max(0.0, float(min_write_interval))
@@ -1139,7 +1139,7 @@ class _DriveRateLimiter:
         self._cooldown_until = 0.0
         if self._consecutive_limits > 0 or self._adaptive_interval > 0.0:
             self._consecutive_limits = 0
-            self._adaptive_interval = max(0.0, self._adaptive_interval * 0.85 - 0.01)
+            self._adaptive_interval = max(0.0, self._adaptive_interval * 0.96 - 0.005)
 
 
 class _DriveQuotaError(ValueError):
@@ -1175,6 +1175,7 @@ _PERMANENT_403_REASONS = frozenset({
     "domainpolicy",
     "filenotdownloadable",
     "filenevermodifiable",
+    "storagequotaexceeded",
 })
 
 _QUOTA_403_REASONS = frozenset({
@@ -1228,9 +1229,14 @@ def _is_transient_drive_403(status: int, body_text: str) -> bool:
     if status != 403:
         return False
     reason, _ = _extract_drive_error_info(body_text)
-    if reason.lower() in _TRANSIENT_403_REASONS:
+    reason_lower = reason.lower()
+    if reason_lower in _PERMANENT_403_REASONS:
+        return False
+    if reason_lower in _TRANSIENT_403_REASONS:
         return True
     lower = body_text.lower()
+    if "storagequotaexceeded" in lower:
+        return False
     return any(
         marker in lower
         for marker in (
@@ -1287,14 +1293,12 @@ async def _drive_request_with_refresh(
     base_headers = dict(kwargs.pop("headers", None) or {})
     last_refreshed_token: Optional[str] = None
     unknown_403_count = 0
-    just_slept = False
     last_exc: Optional[Exception] = None
     resp: Optional[httpx.Response] = None
     is_write = method.upper() in ("POST", "PUT", "PATCH", "DELETE")
     for attempt in range(_MAX_DRIVE_RETRIES):
-        if rate_limiter is not None and not just_slept:
+        if rate_limiter is not None:
             await rate_limiter.wait_if_needed(is_write=is_write)
-        just_slept = False
         used_token = tm.access_token
         headers = {**base_headers, "Authorization": f"Bearer {used_token}"}
         try:
@@ -1316,7 +1320,6 @@ async def _drive_request_with_refresh(
                     await rate_limiter.sleep_and_cooldown(delay)
                 else:
                     await asyncio.sleep(delay)
-                just_slept = True
                 continue
             raise
         if resp.status_code == 401 and used_token != last_refreshed_token and tm.can_refresh:
@@ -1348,7 +1351,6 @@ async def _drive_request_with_refresh(
                 await rate_limiter.sleep_and_cooldown(delay)
             else:
                 await asyncio.sleep(delay)
-            just_slept = True
             continue
         if rate_limiter is not None and resp.status_code < 400:
             rate_limiter.on_success()
@@ -1371,9 +1373,21 @@ def _raise_drive_http_error(
         reason, api_msg = _extract_drive_error_info(body_text)
         reason_lower = reason.lower()
         lower = body_text.lower()
-        if reason_lower in _QUOTA_403_REASONS or "quota" in lower or "rate" in lower:
+        if reason_lower == "storagequotaexceeded" or "storagequotaexceeded" in lower:
+            raise ValueError(
+                f"Недостаточно места в Google Drive (превышена квота хранилища) для{file_ctx}."
+            )
+        if reason_lower == "downloadquotaexceeded" or "downloadquotaexceeded" in lower:
             raise _DriveQuotaError(
                 f"Google Drive временно ограничил скачивание файла{file_ctx} (превышена квота). Попробуйте позже."
+            )
+        if reason_lower in ("userratelimitexceeded", "ratelimitexceeded", "sharingratelimitexceeded") or "rate" in lower:
+            raise _DriveQuotaError(
+                f"Google Drive временно ограничил частоту запросов для{file_ctx} (превышен лимит API). Попробуйте позже."
+            )
+        if reason_lower in _QUOTA_403_REASONS or "quota" in lower:
+            raise _DriveQuotaError(
+                f"Google Drive временно ограничил операцию для{file_ctx} (превышена квота). Попробуйте позже."
             )
         if reason_lower == "cannotdownloadabusivefile":
             raise ValueError(
@@ -4038,9 +4052,9 @@ async def transfer_gdrive_to_gdrive(
     dst_rate_limiter: Optional[_DriveRateLimiter] = None,
     progress_detail_cb: Optional[Callable[[int, int, int, int, int], None]] = None,
     skipped_cb: Optional[Callable[[int], None]] = None,
-    concurrency: int = 10,
+    concurrency: int = 5,
     stream_concurrency: int = 6,
-    list_concurrency: int = 8,
+    list_concurrency: int = 4,
 ) -> dict[str, Any]:
     """Гибридный перенос папок и файлов из одного Google Drive в другой (потоковый pipeline).
 
@@ -4051,7 +4065,7 @@ async def transfer_gdrive_to_gdrive(
     src_tm = _resolve_token_manager(src_access_token, src_token_manager)
     dst_tm = _resolve_token_manager(dst_access_token, dst_token_manager)
     src_limiter = src_rate_limiter or _DriveRateLimiter()
-    dst_limiter = dst_rate_limiter or _DriveRateLimiter()
+    dst_limiter = dst_rate_limiter or _DriveRateLimiter(min_write_interval=0.25)
 
     if not items:
         return {
@@ -4171,6 +4185,7 @@ async def transfer_gdrive_to_gdrive(
 
     folder_resolver = _DriveFolderResolver(client, dst_tm, dst_limiter)
     list_sem = asyncio.Semaphore(max(1, list_concurrency))
+    folder_sem = asyncio.Semaphore(max(1, min(2, concurrency)))
     copy_sem = asyncio.Semaphore(max(1, concurrency))
     stream_sem = asyncio.Semaphore(max(1, stream_concurrency))
     visited_folders: set[str] = set()
@@ -4226,6 +4241,7 @@ async def transfer_gdrive_to_gdrive(
     last_emit = 0.0
     next_task_idx = 0
     transfer_tasks: list[asyncio.Task[None]] = []
+    walk_tasks: set[asyncio.Task[None]] = set()
 
     consecutive_dst_quota_errors = 0
     first_quota_err_ts = 0.0
@@ -4245,9 +4261,33 @@ async def transfer_gdrive_to_gdrive(
 
     def _cancel_other_tasks() -> None:
         cur = asyncio.current_task()
-        for t in transfer_tasks:
+        for t in (*transfer_tasks, *list(walk_tasks)):
             if t is not cur and not t.done():
                 t.cancel()
+
+    def _spawn_walk(coro: Awaitable[None]) -> asyncio.Task[None]:
+        task = asyncio.create_task(coro)
+        walk_tasks.add(task)
+        task.add_done_callback(walk_tasks.discard)
+        return task
+
+    def _handle_dst_quota_error() -> None:
+        nonlocal consecutive_dst_quota_errors, first_quota_err_ts, quota_abort_exc
+        now_q = time.monotonic()
+        if consecutive_dst_quota_errors == 0:
+            first_quota_err_ts = now_q
+        consecutive_dst_quota_errors += 1
+        if (
+            quota_abort_exc is None
+            and consecutive_dst_quota_errors >= _QUOTA_CIRCUIT_MIN_ERRORS
+            and (now_q - first_quota_err_ts) >= _QUOTA_CIRCUIT_MIN_ELAPSED_SEC
+        ):
+            quota_abort_exc = _DriveQuotaError(
+                "Google Drive отклонил запись/копирование (исчерпан суточный лимит 750 ГБ/24 ч "
+                "или квота аккаунта получателя). Уже перенесённые файлы сохранены — повторите "
+                "перенос позже, дубликаты будут автоматически пропущены."
+            )
+            _cancel_other_tasks()
 
     async def _transfer_one(
         idx: int,
@@ -4349,21 +4389,7 @@ async def transfer_gdrive_to_gdrive(
                 failed_files.append(f"{display_path}: {exc}")
             logger.warning("GDrive->GDrive transfer item failed (%s): %s", fname, exc)
             if isinstance(exc, _DriveQuotaError):
-                now_q = time.monotonic()
-                if consecutive_dst_quota_errors == 0:
-                    first_quota_err_ts = now_q
-                consecutive_dst_quota_errors += 1
-                if (
-                    quota_abort_exc is None
-                    and consecutive_dst_quota_errors >= _QUOTA_CIRCUIT_MIN_ERRORS
-                    and (now_q - first_quota_err_ts) >= _QUOTA_CIRCUIT_MIN_ELAPSED_SEC
-                ):
-                    quota_abort_exc = _DriveQuotaError(
-                        "Google Drive отклонил запись/копирование (исчерпан суточный лимит 750 ГБ/24 ч "
-                        "или квота аккаунта получателя). Уже перенесённые файлы сохранены — повторите "
-                        "перенос позже, дубликаты будут автоматически пропущены."
-                    )
-                    _cancel_other_tasks()
+                _handle_dst_quota_error()
             _emit_progress(False)
 
     def _schedule_file(fe: dict[str, Any], target_parent_id: Optional[str]) -> None:
@@ -4401,19 +4427,42 @@ async def transfer_gdrive_to_gdrive(
         except Exception as exc:
             return None, exc
 
+    async def _ensure_folder_safe(rel_dir: str) -> tuple[Optional[str], Optional[Exception]]:
+        try:
+            async with folder_sem:
+                if quota_abort_exc is not None:
+                    return None, None
+                res = await folder_resolver.ensure_path(dst_folder_id, rel_dir)
+                return res, None
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            return None, exc
+
     async def _walk_folder(folder_id: str, rel_dir: str, root_item_id: str) -> None:
         nonlocal first_root_drive_id
         if quota_abort_exc is not None or folder_id in visited_folders:
             return
         visited_folders.add(folder_id)
 
-        target_parent_id, (children, list_exc) = await asyncio.gather(
-            folder_resolver.ensure_path(dst_folder_id, rel_dir),
+        (target_parent_id, ensure_exc), (children, list_exc) = await asyncio.gather(
+            _ensure_folder_safe(rel_dir),
             _list_folder_safe(folder_id, rel_dir),
         )
         if first_root_drive_id is None and rel_dir:
             top_dir = rel_dir.split("/", 1)[0]
             first_root_drive_id = folder_resolver._cache.get((dst_folder_id or "root", top_dir))
+
+        if ensure_exc is not None:
+            if _is_fatal_folder_error(ensure_exc):
+                raise ensure_exc
+            logger.warning("GDrive->GDrive folder creation failed (%s): %s", rel_dir or folder_id, ensure_exc)
+            _record_walk_failure(rel_dir or folder_id, ensure_exc)
+            if isinstance(ensure_exc, _DriveQuotaError):
+                _handle_dst_quota_error()
+            return
+        if quota_abort_exc is not None:
+            return
 
         if list_exc is not None:
             if _is_fatal_folder_error(list_exc):
@@ -4423,7 +4472,7 @@ async def transfer_gdrive_to_gdrive(
             return
         assert children is not None
 
-        subtasks: list[Awaitable[None]] = []
+        subtasks: list[asyncio.Task[None]] = []
         for child in children:
             if quota_abort_exc is not None:
                 break
@@ -4451,7 +4500,7 @@ async def transfer_gdrive_to_gdrive(
                     sub_root_id = eff_id
                     if root_item_id in server_copy_roots:
                         await _ensure_shortcut_folder_perm(eff_id)
-                subtasks.append(_walk_folder(eff_id, sub_rel, sub_root_id))
+                subtasks.append(_spawn_walk(_walk_folder(eff_id, sub_rel, sub_root_id)))
             else:
                 raw_size = eff.get("size")
                 file_size = int(raw_size) if raw_size is not None and str(raw_size).isdigit() else None
@@ -4468,7 +4517,14 @@ async def transfer_gdrive_to_gdrive(
                     target_parent_id,
                 )
         if subtasks and quota_abort_exc is None:
-            await asyncio.gather(*subtasks)
+            sub_results = await asyncio.gather(*subtasks, return_exceptions=True)
+            if quota_abort_exc is not None:
+                return
+            for res in sub_results:
+                if isinstance(res, BaseException) and not isinstance(res, asyncio.CancelledError):
+                    raise res
+            if any(isinstance(res, asyncio.CancelledError) for res in sub_results):
+                raise asyncio.CancelledError()
 
     async def _cleanup_permissions() -> None:
         if not granted_perms:
@@ -4483,10 +4539,10 @@ async def transfer_gdrive_to_gdrive(
 
     try:
         _emit_progress(True)
-        root_folder_coros: list[Awaitable[None]] = []
+        root_folder_tasks: list[asyncio.Task[None]] = []
         for root in resolved_roots:
             if root["is_folder"]:
-                root_folder_coros.append(_walk_folder(root["file_id"], root["name"], root["file_id"]))
+                root_folder_tasks.append(_spawn_walk(_walk_folder(root["file_id"], root["name"], root["file_id"])))
             else:
                 _schedule_file(
                     {
@@ -4500,8 +4556,15 @@ async def transfer_gdrive_to_gdrive(
                     },
                     dst_folder_id,
                 )
-        if root_folder_coros:
-            await asyncio.gather(*root_folder_coros)
+        if root_folder_tasks:
+            walk_results = await asyncio.gather(*root_folder_tasks, return_exceptions=True)
+            if quota_abort_exc is not None:
+                raise quota_abort_exc
+            for res in walk_results:
+                if isinstance(res, BaseException) and not isinstance(res, asyncio.CancelledError):
+                    raise res
+            if any(isinstance(res, asyncio.CancelledError) for res in walk_results):
+                raise asyncio.CancelledError()
         if transfer_tasks:
             results = await asyncio.gather(*transfer_tasks, return_exceptions=True)
             if quota_abort_exc is not None:
@@ -4515,7 +4578,7 @@ async def transfer_gdrive_to_gdrive(
             raise quota_abort_exc
         _emit_progress(True)
     finally:
-        pending_tasks = [t for t in transfer_tasks if not t.done()]
+        pending_tasks = [t for t in (*list(walk_tasks), *transfer_tasks) if not t.done()]
         if pending_tasks:
             for t in pending_tasks:
                 t.cancel()

@@ -221,3 +221,66 @@ active = true
     assert get_modal_profile_credentials("usgoogl202612", toml) == ("ak-12", "as-12")
     assert get_modal_profile_credentials("NEUBEGINNER", toml) == ("ak-neu", "as-neu")
     assert get_modal_profile_credentials("missing", toml) is None
+
+
+def test_sort_modal_profile_values():
+    from desktop_client.gui import CUSTOM_MODAL_OPTION, sort_modal_profile_values
+
+    raw = ["usgoogl20266", "bolt32466", "Alpha", "ju-1", "bolt32466", CUSTOM_MODAL_OPTION, " 062024ju-02 "]
+    assert sort_modal_profile_values(raw) == [
+        CUSTOM_MODAL_OPTION,
+        "062024ju-02",
+        "Alpha",
+        "bolt32466",
+        "ju-1",
+        "usgoogl20266",
+    ]
+    assert sort_modal_profile_values(raw, include_custom=False) == [
+        "062024ju-02",
+        "Alpha",
+        "bolt32466",
+        "ju-1",
+        "usgoogl20266",
+    ]
+
+
+def test_searchable_combobox_filter_and_selection():
+    import tkinter as tk
+    import customtkinter as ctk
+    from desktop_client.gui import CUSTOM_MODAL_OPTION, SearchableComboBox, sort_modal_profile_values
+
+    root = ctk.CTk()
+    root.withdraw()
+    try:
+        var = tk.StringVar(value=CUSTOM_MODAL_OPTION)
+        selected: list[str] = []
+        values = sort_modal_profile_values(["usgoogl20266", "bolt32466", "ju-1", "usgoogl202612"])
+        combo = SearchableComboBox(root, values=values, variable=var, command=selected.append)
+
+        assert combo.get() == CUSTOM_MODAL_OPTION
+        assert combo.cget("values") == values
+        assert combo.filter_values("") == values
+        assert combo.filter_values("USG") == ["usgoogl202612", "usgoogl20266"]
+        assert combo.filter_values("ju-1") == ["ju-1"]
+        assert combo.filter_values("not-found") == []
+
+        combo._open_popup()
+        root.update()
+        assert combo._popup is not None and combo._listbox is not None
+        assert list(combo._listbox.get(0, tk.END)) == values
+        assert combo._search_var is not None
+        combo._search_var.set("usg")
+        root.update()
+        assert list(combo._listbox.get(0, tk.END)) == ["usgoogl202612", "usgoogl20266"]
+        combo._close_popup()
+        assert combo._popup is None
+
+        combo._select_value("usgoogl202612")
+        assert combo.get() == "usgoogl202612"
+        assert var.get() == "usgoogl202612"
+        assert selected == ["usgoogl202612"]
+
+        combo.configure(values=[CUSTOM_MODAL_OPTION, "alpha", "beta"])
+        assert combo.filter_values("alp") == ["alpha"]
+    finally:
+        root.destroy()

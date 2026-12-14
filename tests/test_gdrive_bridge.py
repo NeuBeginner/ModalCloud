@@ -3511,6 +3511,100 @@ def test_gdrive_shortcut_helpers_and_folder_size_with_cycle_guard():
     assert stats == {"total_bytes": 1000, "file_count": 2, "folder_count": 1}
 
 
+def test_compute_drive_folder_size_resolves_file_and_chained_shortcuts():
+    from desktop_client.gdrive_oauth import (
+        GDRIVE_FOLDER_MIME,
+        GDRIVE_SHORTCUT_MIME,
+        compute_drive_folder_size,
+    )
+
+    get_calls: dict[str, int] = {}
+
+    class FileShortcutTransport(httpx.BaseTransport):
+        def handle_request(self, request: httpx.Request) -> httpx.Response:
+            path = request.url.path
+            if path.endswith("/files"):
+                q = request.url.params.get("q", "")
+                if "'root_sc' in parents" in q:
+                    return httpx.Response(
+                        200,
+                        json={
+                            "files": [
+                                {"id": "f_direct", "mimeType": "application/octet-stream", "size": "500"},
+                                {
+                                    "id": "sc_file_1",
+                                    "mimeType": GDRIVE_SHORTCUT_MIME,
+                                    "shortcutDetails": {
+                                        "targetId": "target_bin",
+                                        "targetMimeType": "application/octet-stream",
+                                    },
+                                },
+                                {
+                                    "id": "sc_file_dup",
+                                    "mimeType": GDRIVE_SHORTCUT_MIME,
+                                    "shortcutDetails": {
+                                        "targetId": "target_bin",
+                                        "targetMimeType": "application/octet-stream",
+                                    },
+                                },
+                                {
+                                    "id": "sc_chain",
+                                    "mimeType": GDRIVE_SHORTCUT_MIME,
+                                    "shortcutDetails": {"targetId": "hop_1"},
+                                },
+                                {
+                                    "id": "sc_unknown_folder",
+                                    "mimeType": GDRIVE_SHORTCUT_MIME,
+                                    "shortcutDetails": {"targetId": "hidden_folder"},
+                                },
+                                {
+                                    "id": "sc_missing",
+                                    "mimeType": GDRIVE_SHORTCUT_MIME,
+                                    "shortcutDetails": {
+                                        "targetId": "missing_file",
+                                        "targetMimeType": "application/octet-stream",
+                                    },
+                                },
+                            ]
+                        },
+                    )
+                if "'hidden_folder' in parents" in q:
+                    return httpx.Response(
+                        200,
+                        json={"files": [{"id": "f_in_folder", "mimeType": "application/octet-stream", "size": "300"}]},
+                    )
+                return httpx.Response(200, json={"files": []})
+
+            file_id = path.rsplit("/", 1)[-1]
+            get_calls[file_id] = get_calls.get(file_id, 0) + 1
+            if file_id == "target_bin":
+                return httpx.Response(200, json={"id": "target_bin", "mimeType": "application/octet-stream", "size": "2000"})
+            if file_id == "hop_1":
+                return httpx.Response(
+                    200,
+                    json={
+                        "id": "hop_1",
+                        "mimeType": GDRIVE_SHORTCUT_MIME,
+                        "shortcutDetails": {"targetId": "hop_2"},
+                    },
+                )
+            if file_id == "hop_2":
+                return httpx.Response(200, json={"id": "hop_2", "mimeType": "video/mp4", "size": "7000"})
+            if file_id == "hidden_folder":
+                return httpx.Response(200, json={"id": "hidden_folder", "mimeType": GDRIVE_FOLDER_MIME})
+            if file_id == "missing_file":
+                return httpx.Response(404, json={"error": {"message": "File not found"}})
+            return httpx.Response(404, json={"error": {"message": "Not found"}})
+
+    with httpx.Client(transport=FileShortcutTransport()) as client:
+        stats = compute_drive_folder_size("tok", "root_sc", client=client)
+
+    # f_direct(500) + sc_file_1(2000) + sc_file_dup(2000) + sc_chain(7000) + f_in_folder(300) = 11800, 5 files, 1 folder
+    assert stats == {"total_bytes": 11800, "file_count": 5, "folder_count": 1}
+    # Повторный ярлык на тот же target_bin должен брать метаданные из кэша, а не делать второй GET
+    assert get_calls["target_bin"] == 1
+
+
 def test_import_from_gdrive_oauth_top_level_shortcuts(tmp_path):
     folder_payload = b"Inside shortcut folder"
     file_payload = b"Target file via shortcut"

@@ -703,6 +703,69 @@ def compute_drive_folder_size(
     visited: set[str] = {root_id}
     queue: deque[str] = deque([root_id])
     batch_limit = 20
+    shortcut_meta_cache: dict[str, Optional[dict[str, Any]]] = {}
+
+    def get_with_retry(
+        http_client: httpx.Client,
+        url: str,
+        params: dict[str, str],
+    ) -> httpx.Response:
+        resp: Optional[httpx.Response] = None
+        for attempt in range(3):
+            resp = http_client.get(
+                url,
+                params=params,
+                headers={"Authorization": f"Bearer {access_token}"},
+            )
+            if resp.status_code not in (429, 500, 502, 503):
+                break
+            if should_cancel and should_cancel():
+                return resp
+            time.sleep(0.4 * (attempt + 1))
+        assert resp is not None
+        return resp
+
+    def resolve_shortcut_target(http_client: httpx.Client, target_id: str) -> Optional[dict[str, Any]]:
+        if target_id in shortcut_meta_cache:
+            return shortcut_meta_cache[target_id]
+
+        cur_id = target_id
+        seen_hops: set[str] = set()
+        resolved: Optional[dict[str, Any]] = None
+        for _ in range(5):
+            if not cur_id or cur_id in seen_hops or (should_cancel and should_cancel()):
+                resolved = None
+                break
+            seen_hops.add(cur_id)
+            resp = get_with_retry(
+                http_client,
+                f"{GDRIVE_FILES_URL}/{cur_id}",
+                {
+                    "fields": "id,mimeType,size,shortcutDetails",
+                    "supportsAllDrives": "true",
+                },
+            )
+            if should_cancel and should_cancel():
+                return None
+            if resp.status_code == 401:
+                raise PermissionError("Токен Google Drive истёк. Войдите в Google заново.")
+            if resp.status_code in (403, 404):
+                resolved = None
+                break
+            if resp.status_code != 200:
+                _raise_drive_api_error(resp)
+            meta = resp.json() or {}
+            if meta.get("mimeType") != GDRIVE_SHORTCUT_MIME:
+                resolved = meta
+                break
+            next_details = meta.get("shortcutDetails") or {}
+            if not isinstance(next_details, dict):
+                resolved = None
+                break
+            cur_id = str(next_details.get("targetId") or "").strip()
+
+        shortcut_meta_cache[target_id] = resolved
+        return resolved
 
     def fetch_batch(http_client: httpx.Client, batch_ids: list[str]) -> None:
         nonlocal total_bytes, file_count, folder_count
@@ -726,20 +789,10 @@ def compute_drive_folder_size(
             if page_token:
                 params["pageToken"] = page_token
 
-            resp: Optional[httpx.Response] = None
-            for attempt in range(3):
-                resp = http_client.get(
-                    GDRIVE_FILES_URL,
-                    params=params,
-                    headers={"Authorization": f"Bearer {access_token}"},
-                )
-                if resp.status_code not in (429, 500, 502, 503):
-                    break
-                if should_cancel and should_cancel():
-                    return
-                time.sleep(0.4 * (attempt + 1))
+            resp = get_with_retry(http_client, GDRIVE_FILES_URL, params)
+            if should_cancel and should_cancel():
+                return
 
-            assert resp is not None
             if resp.status_code == 400 and len(batch_ids) > 1:
                 mid = len(batch_ids) // 2
                 fetch_batch(http_client, batch_ids[:mid])
@@ -748,11 +801,7 @@ def compute_drive_folder_size(
             if resp.status_code == 401:
                 raise PermissionError("Токен Google Drive истёк. Войдите в Google заново.")
             if resp.status_code != 200:
-                try:
-                    detail = resp.json().get("error", {}).get("message") or resp.text
-                except Exception:
-                    detail = resp.text
-                raise RuntimeError(f"Ошибка Google Drive API ({resp.status_code}): {detail}")
+                _raise_drive_api_error(resp)
 
             data = resp.json()
             for item in data.get("files") or []:
@@ -765,15 +814,33 @@ def compute_drive_folder_size(
                         folder_count += 1
                 elif mime == GDRIVE_SHORTCUT_MIME:
                     details = item.get("shortcutDetails") or {}
-                    if isinstance(details, dict):
-                        target_id = str(details.get("targetId") or "").strip()
-                        target_mime = str(details.get("targetMimeType") or "").strip()
-                        if target_id and target_mime == GDRIVE_FOLDER_MIME:
-                            if target_id not in visited:
-                                visited.add(target_id)
-                                queue.append(target_id)
-                                folder_count += 1
-                    continue
+                    if not isinstance(details, dict):
+                        continue
+                    target_id = str(details.get("targetId") or "").strip()
+                    target_mime = str(details.get("targetMimeType") or "").strip()
+                    if not target_id:
+                        continue
+                    if target_mime == GDRIVE_FOLDER_MIME:
+                        if target_id not in visited:
+                            visited.add(target_id)
+                            queue.append(target_id)
+                            folder_count += 1
+                        continue
+                    resolved = resolve_shortcut_target(http_client, target_id)
+                    if not resolved:
+                        continue
+                    resolved_mime = str(resolved.get("mimeType") or "")
+                    if resolved_mime == GDRIVE_FOLDER_MIME:
+                        resolved_id = str(resolved.get("id") or target_id)
+                        if resolved_id and resolved_id not in visited:
+                            visited.add(resolved_id)
+                            queue.append(resolved_id)
+                            folder_count += 1
+                    else:
+                        file_count += 1
+                        size_val = resolved.get("size")
+                        if str(size_val or "").isdigit():
+                            total_bytes += int(size_val)
                 else:
                     file_count += 1
                     size_val = item.get("size")

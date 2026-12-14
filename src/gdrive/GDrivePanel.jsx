@@ -1161,6 +1161,20 @@ export default function GDrivePanel({
                     </div>
                     {job.error ? <div className="mc-error">{job.error}</div> : null}
                     {job.warning ? <div className="mc-warning" style={{ color: '#fbbf24', fontSize: 12, marginTop: 4 }}>{job.warning}</div> : null}
+                    {Array.isArray(job.failed_files) && job.failed_files.length > 0 ? (
+                      <details className="mc-gd-failed-files" style={{ marginTop: 4, fontSize: 12, color: '#fde68a' }}>
+                        <summary style={{ cursor: 'pointer' }}>
+                          Непередавшиеся файлы ({job.failed_files.length})
+                        </summary>
+                        <ul style={{ margin: '4px 0 0 16px', padding: 0, maxHeight: 160, overflowY: 'auto' }}>
+                          {job.failed_files.map((item, idx) => (
+                            <li key={`${job.id}-fail-${idx}`} style={{ wordBreak: 'break-word', marginBottom: 2 }}>
+                              {item}
+                            </li>
+                          ))}
+                        </ul>
+                      </details>
+                    ) : null}
                     {job.web_view_link ? (
                       <a className="mc-gd-link" href={job.web_view_link} target="_blank" rel="noreferrer">
                         <ExternalLink size={12} /> Открыть в Google Drive

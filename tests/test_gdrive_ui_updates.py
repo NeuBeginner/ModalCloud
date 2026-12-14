@@ -21,7 +21,12 @@ from desktop_client.gdrive_oauth import (  # noqa: E402
     create_drive_folder,
     list_drive_folders,
 )
-from desktop_client.gui import ModalCloudDriveApp, format_job_timestamps  # noqa: E402
+from desktop_client.gui import (  # noqa: E402
+    ModalCloudDriveApp,
+    extract_job_failed_files,
+    format_job_timestamps,
+    format_job_warning_text,
+)
 import modal_app  # noqa: E402
 
 
@@ -802,3 +807,144 @@ def test_gdrive_format_api_error_404_mentions_ju1() -> None:
     assert "HTTP 404" in msg
     assert "ju-1" in msg
     assert "neubeginner" not in msg
+
+
+def test_gdrive_get_compute_target_prefers_selected_compute_profile(monkeypatch) -> None:
+    app = ModalCloudDriveApp.__new__(ModalCloudDriveApp)
+    app.profiles = {}
+    app.modal_profile_var = type("_Var", (), {"get": staticmethod(lambda: "usgoogl20266")})()
+    resolved_calls: list[str] = []
+    app._get_or_resolve_compute_url = lambda prof: (  # type: ignore[method-assign]
+        resolved_calls.append(prof) or f"https://{prof}--modalcloud-web.us-east.modal.run"
+    )
+    monkeypatch.setattr(
+        gui_mod,
+        "get_modal_profile_credentials",
+        lambda prof: ("tid-12", "tsec-12") if prof == "usgoogl202612" else None,
+    )
+
+    eff_url, headers, tid, tsec = app._gdrive_get_compute_target(
+        None, "https://usgoogl202612--modalcloud-web.modal.run"
+    )
+    assert resolved_calls == ["usgoogl20266"]
+    assert eff_url == "https://usgoogl20266--modalcloud-web.us-east.modal.run"
+    assert headers == {
+        "X-Modal-Target-Token-Id": "tid-12",
+        "X-Modal-Target-Token-Secret": "tsec-12",
+    }
+    assert tid == "tid-12"
+    assert tsec == "tsec-12"
+
+
+def test_gdrive_format_api_error_404_mentions_selected_compute_profile() -> None:
+    app = ModalCloudDriveApp.__new__(ModalCloudDriveApp)
+    app.modal_profile_var = type("_Var", (), {"get": staticmethod(lambda: "usgoogl20266")})()
+    msg = app._gdrive_format_api_error(gui_mod.ModalApiError("HTTP 404", 404))
+    assert "HTTP 404" in msg
+    assert "usgoogl20266" in msg
+
+
+def test_extract_and_format_job_warning_text() -> None:
+    assert extract_job_failed_files({}) == []
+    assert extract_job_failed_files({"failed_files": None}) == []
+    assert extract_job_failed_files({"failed_files": ["  ", " a.jpg: err1 ", ""]}) == ["a.jpg: err1"]
+
+    assert format_job_warning_text("Предупреждение", []) == "Предупреждение"
+    assert (
+        format_job_warning_text("Передано 9 из 10 ф., не удалось: 1.", ["dir/a.jpg: quota exceeded"])
+        == "Передано 9 из 10 ф., не удалось: 1. — dir/a.jpg: quota exceeded"
+    )
+    assert (
+        format_job_warning_text("Передано 8 из 10 ф., не удалось: 2.", ["a.jpg: e1", "b.jpg: e2"])
+        == "Передано 8 из 10 ф., не удалось: 2. Первая ошибка: a.jpg: e1"
+    )
+    assert (
+        format_job_warning_text("", ["a.jpg: e1"])
+        == "Ошибок при передаче файлов: 1. — a.jpg: e1"
+    )
+    long_err = "x" * 300
+    formatted_long = format_job_warning_text("Warn", [long_err], max_inline_len=30)
+    assert formatted_long.endswith("…")
+    assert len(formatted_long) < 60
+
+
+def test_gdrive_job_card_failed_files_button_and_logging() -> None:
+    root = ctk.CTk()
+    root.withdraw()
+    try:
+        app = ModalCloudDriveApp.__new__(ModalCloudDriveApp)
+        app._gdrive_jobs_empty_lbl = None
+        app._gdrive_job_widgets = {}
+        app._gdrive_job_speed_cache = {}
+        app._gdrive_font_bold = ctk.CTkFont(weight="bold")
+        app._gdrive_font_small = ctk.CTkFont(size=11)
+        app._gdrive_font_normal = ctk.CTkFont()
+        app._gdrive_update_jobs_header = lambda: None  # type: ignore[method-assign]
+        logs: list[str] = []
+        app._append_log = lambda text: logs.append(text)  # type: ignore[method-assign]
+        app.gdrive_jobs_frame = ctk.CTkFrame(root)
+
+        job = {
+            "id": "job-fail-1",
+            "direction": "drive_to_drive",
+            "status": "done",
+            "name": "Папка: ! ! ! Move2cloud",
+            "transferred_bytes": 1000,
+            "total_bytes": 1000,
+            "files_done": 47079,
+            "files_total": 47080,
+            "files_failed": 1,
+            "failed_files": ["! ! ! Move2cloud/Camera/IMG_1.jpg: quota exceeded"],
+            "warning": "Передано 47079 из 47080 ф., не удалось: 1.",
+        }
+        app._gdrive_jobs = [job]
+
+        app._gdrive_render_jobs()
+
+        entry = app._gdrive_job_widgets["job-fail-1"]
+        foot_txt = str(entry["foot_lbl"].cget("text"))
+        assert "Передано 47079 из 47080 ф., не удалось: 1." in foot_txt
+        assert "IMG_1.jpg: quota exceeded" in foot_txt
+        assert str(entry["errors_btn"].cget("text")) == "Ошибки (1)"
+        assert entry["errors_btn"].winfo_manager() == "grid"
+        assert any("IMG_1.jpg: quota exceeded" in line for line in logs)
+
+        logs_before = len(logs)
+        app._gdrive_render_jobs()
+        assert len(logs) == logs_before
+    finally:
+        root.destroy()
+
+
+def test_gdrive_refresh_drive_list_clears_size_cache_only_when_requested():
+    root = ctk.CTk()
+    root.withdraw()
+    try:
+        app = ModalCloudDriveApp.__new__(ModalCloudDriveApp)
+        app._gdrive_active_email = "first@gmail.com"
+        app._gdrive_crumbs = [("root", "Мой диск")]
+        app._gdrive_folder_size_cache = {
+            ("first@gmail.com", "old_id"): {"total_bytes": 100, "file_count": 1, "folder_count": 0},
+            ("second@gmail.com", "other_id"): {"total_bytes": 200, "file_count": 2, "folder_count": 0},
+        }
+        app.gdrive_search_var = tk.StringVar(value="")
+        app.gdrive_crumb_var = tk.StringVar(value="")
+        app.gdrive_auth_status_var = tk.StringVar(value="")
+        app.btn_gdrive_up = ctk.CTkButton(root, text="<-")
+        app.btn_gdrive_refresh = ctk.CTkButton(root, text="Обновить")
+        app._gdrive_update_export_dest_label = lambda: None  # type: ignore[method-assign]
+        app._save_ui_session_state = lambda: None  # type: ignore[method-assign]
+        app._gdrive_ensure_access_token_sync = lambda _e: "tok"  # type: ignore[method-assign]
+        app.after = lambda _ms, *_a: None  # type: ignore[method-assign]
+
+        # Обычная навигация (без refresh_sizes=True) кэш сохраняет
+        app._gdrive_refresh_drive_list()
+        assert ("first@gmail.com", "old_id") in app._gdrive_folder_size_cache
+        assert ("second@gmail.com", "other_id") in app._gdrive_folder_size_cache
+
+        # Явное «Обновить» (refresh_sizes=True) сбрасывает кэш только для активного аккаунта
+        app._gdrive_refresh_drive_list(refresh_sizes=True)
+        assert ("first@gmail.com", "old_id") not in app._gdrive_folder_size_cache
+        assert ("second@gmail.com", "other_id") in app._gdrive_folder_size_cache
+    finally:
+        root.destroy()
